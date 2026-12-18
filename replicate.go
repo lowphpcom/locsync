@@ -13,19 +13,21 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 )
 
 type message struct {
+	Handoff  *handoff `json:",omitempty"`
 	Kind     string
-	Key      string    `json:",omitempty"`
-	Include  selection `json:",omitempty"`
-	Position string    `json:",omitempty"`
-	Archive  *archive  `json:",omitempty"`
-	Offset   int64     `json:",omitempty"`
-	Batch    *batch    `json:",omitempty"`
+	Key      string `json:",omitempty"`
+	Include  selection
+	Position string   `json:",omitempty"`
+	Archive  *archive `json:",omitempty"`
+	Offset   int64    `json:",omitempty"`
+	Batch    *batch   `json:",omitempty"`
 }
 type wire struct {
 	*tls.Conn
@@ -77,17 +79,21 @@ func (w wire) expect(kind string) (message, error) {
 }
 
 func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
-	cfg.NextProtos = []string{"locsync/db/1"}
+	cfg.NextProtos = []string{s.channel("locsync/db/1")}
 	// Reuse the pinned peer check with the database protocol negotiated.
 	if s.Files != nil {
 		if s.Role == "sender" {
 			fc := cfg.Clone()
 			// The verification callback uses the original pinned configuration.
-			cfg.NextProtos = append(cfg.NextProtos, fileProtocol)
-			fc.NextProtos = []string{fileProtocol}
-			go s.watchFiles(fc)
+			cfg.NextProtos = append(cfg.NextProtos, s.channel(fileProtocol))
+			fc.NextProtos = []string{s.channel(fileProtocol)}
+			if s.Generation == 0 {
+				go s.watchFiles(fc)
+			} else {
+				s.fileTLS = fc
+			}
 		} else {
-			cfg.NextProtos = append(cfg.NextProtos, fileProtocol)
+			cfg.NextProtos = append(cfg.NextProtos, s.channel(fileProtocol))
 		}
 	}
 	if s.Role == "sender" {
@@ -106,6 +112,7 @@ func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 	active := make(chan struct{}, 1)
 	filesActive := make(chan struct{}, 1)
 	fileState := new(fileReceiver)
+	var accepted atomic.Bool
 	slots := make(chan struct{}, s.MaxConnections)
 	for {
 		raw, err := ln.Accept()
@@ -122,7 +129,10 @@ func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 				log.Print(err)
 				return
 			}
-			if c.ConnectionState().NegotiatedProtocol == fileProtocol {
+			if c.ConnectionState().NegotiatedProtocol == s.channel(fileProtocol) {
+				if s.Generation > 0 && !accepted.Load() {
+					return
+				}
 				select {
 				case filesActive <- struct{}{}:
 					defer func() { <-filesActive }()
@@ -140,7 +150,7 @@ func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 			default:
 				return
 			}
-			if err := s.receive(wire{c, time.Duration(s.Sync.SnapshotTimeout) * time.Second}); err != nil {
+			if err := s.receive(wire{c, time.Duration(s.Sync.SnapshotTimeout) * time.Second}, &accepted); err != nil {
 				log.Printf("receive: %v", err)
 			}
 		}()
@@ -161,7 +171,7 @@ func (s settings) push(cfg *tls.Config, identityDER []byte) error {
 		return err
 	}
 	onlyDB := cfg.Clone()
-	onlyDB.NextProtos = []string{"locsync/db/1"}
+	onlyDB.NextProtos = []string{s.channel("locsync/db/1")}
 	c := tls.Client(raw, onlyDB)
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(s.timeout()))
@@ -170,8 +180,8 @@ func (s settings) push(cfg *tls.Config, identityDER []byte) error {
 	}
 	v := s.Sync
 	w := wire{c, time.Duration(v.SnapshotTimeout) * time.Second}
-	key := streamKey(identityDER, v)
-	if err = w.send(message{Kind: "hello", Key: key, Include: v.Include}); err != nil {
+	key := generationKey(identityDER, v, s.Generation)
+	if err = w.send(message{Kind: "hello", Key: key, Include: v.Include, Handoff: s.handoff}); err != nil {
 		return err
 	}
 	state, err := w.expect("state")
@@ -182,6 +192,9 @@ func (s settings) push(cfg *tls.Config, identityDER []byte) error {
 	ctx := context.Background()
 	if _, err = source.head(ctx); err != nil {
 		return err
+	}
+	if s.Generation > 0 && state.Position == "" {
+		return errors.New("refusing full import during handover")
 	}
 	if state.Position == "" {
 		log.Println("preparing initial database snapshot")
@@ -258,6 +271,9 @@ func (s settings) push(cfg *tls.Config, identityDER []byte) error {
 	if ready.Position != state.Position {
 		return errors.New("unexpected receiver GTID")
 	}
+	if s.fileTLS != nil {
+		s.fileOnce.Do(func() { go s.watchFiles(s.fileTLS) })
+	}
 	w.wait = s.timeout()
 	return source.consume(ctx, pos, head, false, func(b batch) error {
 		m := message{Kind: "ping"}
@@ -284,7 +300,7 @@ func (s settings) push(cfg *tls.Config, identityDER []byte) error {
 	})
 }
 
-func (s settings) receive(w wire) error {
+func (s settings) receive(w wire, accepted *atomic.Bool) error {
 	hello, err := w.expect("hello")
 	if err != nil {
 		return err
@@ -296,7 +312,7 @@ func (s settings) receive(w wire) error {
 	if err != nil {
 		return err
 	}
-	pos, err := current(c, hello.Key)
+	pos, err := s.receivePosition(c, hello)
 	c.Close()
 	if err != nil {
 		return err
@@ -350,6 +366,7 @@ func (s settings) receive(w wire) error {
 		default:
 			return errors.New("unexpected sync message")
 		}
+		accepted.Store(true)
 		if err = w.send(message{Kind: "ack", Position: pos}); err != nil {
 			return err
 		}

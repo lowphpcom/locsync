@@ -103,7 +103,7 @@ func (s sourceConfig) head(ctx context.Context) (string, error) {
 	if fields[0] == strconv.FormatUint(uint64(s.ServerID), 10) || fields[1] != "1" || fields[2] != "ROW" || fields[3] != "FULL" || fields[4] == "" {
 		return "", errors.New("require distinct server_id, log_bin, ROW, FULL and nonempty GTID")
 	}
-	return fields[4], nil
+	return strings.Clone(fields[4]), nil
 }
 
 var meta = []byte("meta")

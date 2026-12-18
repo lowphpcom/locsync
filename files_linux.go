@@ -151,6 +151,10 @@ func (s settings) scan(fd int, root *os.Root, cache hashes, watches map[int]bool
 		if err != nil {
 			return err
 		}
+		// A promoted receiver keeps its private transfer staging directory.
+		if path == staging && d.IsDir() {
+			return fs.SkipDir
+		}
 		if path != "." && rules.excluded(path, d.IsDir()) {
 			if d.IsDir() {
 				return fs.SkipDir
@@ -538,6 +542,9 @@ func (s settings) receiveFiles(c *tls.Conn, state *fileReceiver) error {
 		return errors.New("staging directory replaced")
 	}
 	statePath := filepath.Join(s.NodeDir, "managed-files.json")
+	if s.Generation != 0 {
+		statePath = filepath.Join(s.NodeDir, fmt.Sprintf("managed-files-%d.json", s.Generation))
+	}
 	var previous manifest
 	data, err := os.ReadFile(statePath)
 	if err == nil {

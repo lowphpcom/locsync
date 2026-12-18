@@ -1,5 +1,6 @@
 {
   "role": "sender",
+  "generation": 0,
   "node_dir": "node",
   "peer_cert": "receiver.crt",
   "target_host": "127.0.0.1",

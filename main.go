@@ -18,6 +18,7 @@ import (
 )
 
 const protocol = "locsync/1"
+const version = "v0.1.0"
 
 func initNode(role, dir string) error {
 	usage := x509.ExtKeyUsageClientAuth
@@ -91,23 +92,44 @@ func exchange(c *tls.Conn, server bool, timeout time.Duration) error {
 }
 
 func run(args []string) error {
+	if len(args) == 1 && (args[0] == "version" || args[0] == "--version") {
+		fmt.Println("LocSync", version)
+		return nil
+	}
 	if len(args) == 2 && (args[0] == "capture" || args[0] == "catchup" || args[0] == "status") {
 		return capture(args[0], args[1])
 	}
-	if len(args) != 2 || (args[0] != "init" && args[0] != "run") {
-		return fmt.Errorf("usage: locsync init|run|capture|catchup|status CONFIG.json")
+	if len(args) != 2 || (args[0] != "init" && args[0] != "run" && args[0] != "promote") {
+		return fmt.Errorf("usage: locsync version | locsync init|run|promote|capture|catchup|status CONFIG.json")
 	}
 	s, err := readSettings(args[1])
 	if err != nil {
 		return err
 	}
 	if args[0] == "init" {
+		if s.Generation != 0 {
+			return errors.New("init requires generation zero; keep the original pairing when switching")
+		}
 		return initNode(s.Role, s.NodeDir)
 	}
 	server := s.Role == "receiver"
-	cfg, rotation, err := nodeTLS(s.NodeDir, s.PeerCert, server, s.TLS)
+	cfg, rotation, err := directionTLS(s.NodeDir, s.PeerCert, server, s.TLS, s.Generation%2 == 1)
 	if err != nil {
 		return err
+	}
+	if args[0] == "promote" && (s.Generation == 0 || server || s.Sync == nil) {
+		return errors.New("promote requires the new sender configuration with a positive generation")
+	}
+	if s.Sync != nil {
+		s.localIdentity = rotation.identity.Raw
+		lock, err := s.openDirection(args[0] == "promote")
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if args[0] == "promote" {
+			return nil
+		}
 	}
 	stop := make(chan struct{})
 	defer close(stop)

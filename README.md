@@ -2,11 +2,13 @@
 
 English · [简体中文](README.zh-CN.md) · [MIT License](LICENSE)
 
+**[v0.1.0](https://github.com/lowphpcom/locsync/releases/tag/v0.1.0)** adds manual failover and failback. Run `./locsync version` on both hosts before switching. [Release notes](CHANGELOG.md) · [Handover guide](HANDOVER.md)
+
 LocSync is a companion sync tool for the **WNMP ecosystem**. We recommend using LocSync with WNMP to replicate MariaDB databases and website files across servers.
 
 [WNMP website](https://wnmp.org) · [WNMP on GitHub](https://github.com/lowphpcom/wnmp)
 
-LocSync copies MariaDB databases and a Linux directory from one sender to one receiver. Both nodes use the same Go binary. The sender opens the connections and pushes an initial snapshot followed by incremental changes. The receiver returns progress, file requests and acknowledgements. Changes made on the receiver never flow back.
+LocSync copies MariaDB databases and a Linux directory from one sender to one receiver. Both nodes use the same Go binary. The sender opens the connections and pushes an initial snapshot followed by incremental changes. The receiver returns progress, file requests and acknowledgements. Only the current sender publishes changes.
 
 ```text
 Sender                      TLS 1.3                     Receiver
@@ -17,7 +19,19 @@ Directory ── inventory + changed files ────────────�
 
 The streams run independently over mutually authenticated TLS. Replication needs neither SSH access nor a public MariaDB port.
 
-> **Before you start** • Use an empty target MariaDB instance. Review both file roots. Files at matching paths on the receiver can be replaced. Keep independent backups. Database transactions and file changes do not share a recovery point.
+> **Before you start** • Use an empty target MariaDB instance for the initial copy. Review both file roots. Files at matching paths on the receiver can be replaced. Keep independent backups. Database transactions and file changes do not share a recovery point.
+
+## Disaster recovery and performance
+
+A typical deployment serves traffic on A and keeps B ready in another location. LocSync subscribes to MariaDB's binlog through a local Unix socket on A and watches the website directory. Only B's LocSync port needs to be reachable from A. Follow the [failover and failback guide](HANDOVER.md) to switch direction with a single writer at each stage.
+
+| Phase | Resource use and operational impact |
+| --- | --- |
+| Initial copy | Export, compression, checksums and import consume CPU, disk I/O and bandwidth. Schedule the first copy off peak and reserve space for snapshots and logs. |
+| Database changes | With standard asynchronous replication, application commits do not wait for a remote LocSync acknowledgement. MariaDB still writes and serves the binlog. LocSync waits for each transaction's acknowledgement, so network round trips and receiver write speed affect catch-up. |
+| File changes | A persistent inotify watch triggers inventory scans after events are batched. Only requested files are transferred. Periodic rescans still run when idle, every 30 minutes in the templates. Cost depends on file count, change rate and file sizes. |
+
+Compare peak commit latency, CPU, disk I/O and bandwidth before and after deployment. Track both GTID positions and the last completed file batch. An accidental database deletion also reaches the replica. Retain independent historical backups for point-in-time recovery.
 
 ## Quick start
 

@@ -61,6 +61,8 @@ func emptyTarget(c *client.Conn) error {
 	return nil
 }
 
+const progressDDL = "CREATE TABLE _locsync.progress (id TINYINT PRIMARY KEY,stream_id CHAR(64) NOT NULL,gtid TEXT NOT NULL) ENGINE=InnoDB"
+
 func current(c *client.Conn, key string) (string, error) {
 	rows, err := query(c, "SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='_locsync'")
 	if err != nil {
@@ -100,7 +102,7 @@ func (s settings) restore(f *os.File, a archive) error {
 	if err = execute(c, "CREATE DATABASE _locsync"); err != nil {
 		return err
 	}
-	if err = execute(c, "CREATE TABLE _locsync.progress (id TINYINT PRIMARY KEY,stream_id CHAR(64) NOT NULL,gtid TEXT NOT NULL) ENGINE=InnoDB"); err != nil {
+	if err = execute(c, progressDDL); err != nil {
 		return err
 	}
 	if err = execute(c, "INSERT INTO _locsync.progress VALUES (1,?,'')", a.Key); err != nil {

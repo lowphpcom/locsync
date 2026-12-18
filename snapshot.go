@@ -103,6 +103,8 @@ func query(c *client.Conn, sql string, args ...any) ([][]string, error) {
 		row := make([]string, r.ColumnNumber())
 		for j := range row {
 			row[j], err = r.GetString(i, j)
+			// GetString can alias the driver buffer returned to the pool on Close.
+			row[j] = strings.Clone(row[j])
 			if err != nil {
 				return nil, err
 			}

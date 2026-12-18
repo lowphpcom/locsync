@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,6 +26,12 @@ type fileConfig struct {
 const fileProtocol = "locsync/files/2"
 
 type settings struct {
+	Generation    uint64 `json:"generation"`
+	handoff       *handoff
+	localIdentity []byte
+	fileTLS       *tls.Config
+	fileOnce      *sync.Once
+
 	TLS            certificatePolicy `json:"tls"`
 	Files          *fileConfig       `json:"files"`
 	Sync           *syncConfig       `json:"sync"`
@@ -40,7 +48,7 @@ type settings struct {
 }
 
 func readSettings(path string) (settings, error) {
-	s := settings{TLS: defaultPolicy()}
+	s := settings{fileOnce: new(sync.Once), TLS: defaultPolicy()}
 	if !strings.EqualFold(filepath.Ext(path), ".json") {
 		return s, errors.New("expected .json configuration")
 	}
@@ -89,6 +97,9 @@ func readSettings(path string) (settings, error) {
 		if s.Sync == nil || !strings.HasPrefix(f.Root, "/") || filepath.ToSlash(filepath.Clean(f.Root)) != f.Root || f.Root == "/" || f.Debounce < 10 || f.Debounce > 60000 || f.Rescan < 10 || f.Rescan > 86400 || (s.Role == "receiver" && (s.MaxConnections < 2 || f.SourcePort != 0)) || (f.SourcePort != 0 && f.SourcePort == s.SourcePort) {
 			return s, errors.New("invalid Linux files settings")
 		}
+	}
+	if s.Generation > 0 && s.Sync == nil {
+		return s, errors.New("generation requires sync")
 	}
 	if s.Sync != nil {
 		if err := s.Sync.validate(s.Role); err != nil {

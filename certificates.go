@@ -148,6 +148,9 @@ func (r *certificateRotation) maintain(stop <-chan struct{}) {
 }
 
 func nodeTLS(dir, peer string, server bool, policy certificatePolicy) (*tls.Config, *certificateRotation, error) {
+	return directionTLS(dir, peer, server, policy, false)
+}
+func directionTLS(dir, peer string, server bool, policy certificatePolicy, reversed bool) (*tls.Config, *certificateRotation, error) {
 	if err := policy.validate(); err != nil {
 		return nil, nil, err
 	}
@@ -165,7 +168,11 @@ func nodeTLS(dir, peer string, server bool, policy certificatePolicy) (*tls.Conf
 		role, other = "receiver", "sender"
 		usage = x509.ExtKeyUsageClientAuth
 	}
-	if err = checkIdentity(local, role); err != nil {
+	pinnedRole, pinnedPeer := role, other
+	if reversed {
+		pinnedRole, pinnedPeer = other, role
+	}
+	if err = checkIdentity(local, pinnedRole); err != nil {
 		return nil, nil, err
 	}
 	key, ok := pair.PrivateKey.(ed25519.PrivateKey)
@@ -184,7 +191,7 @@ func nodeTLS(dir, peer string, server bool, policy certificatePolicy) (*tls.Conf
 	if err != nil {
 		return nil, nil, err
 	}
-	if err = checkIdentity(trusted, other); err != nil {
+	if err = checkIdentity(trusted, pinnedPeer); err != nil {
 		return nil, nil, err
 	}
 	roots, err := pinnedRoots(trusted, usage)
