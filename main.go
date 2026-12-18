@@ -18,7 +18,7 @@ import (
 )
 
 const protocol = "locsync/1"
-const version = "v0.1.0"
+const version = "v0.2.0"
 
 func initNode(role, dir string) error {
 	usage := x509.ExtKeyUsageClientAuth
@@ -96,11 +96,32 @@ func run(args []string) error {
 		fmt.Println("LocSync", version)
 		return nil
 	}
+	if len(args) == 2 && (args[0] == "status" || args[0] == "verify" || args[0] == "seal") {
+		s, err := readSettings(args[1])
+		if err == nil {
+			if args[0] == "seal" {
+				if s.Reverse != nil {
+					return errors.New("use follow with reverse")
+				}
+				return s.sendProof("seal")
+			}
+			return s.inspect(args[0])
+		}
+		if args[0] != "status" {
+			return err
+		}
+		if _, old := readSource(args[1]); old != nil {
+			return err
+		}
+	}
 	if len(args) == 2 && (args[0] == "capture" || args[0] == "catchup" || args[0] == "status") {
 		return capture(args[0], args[1])
 	}
+	if len(args) == 2 && (args[0] == "takeover" || args[0] == "follow" || args[0] == "emergency-takeover" || args[0] == "rejoin" || args[0] == "cancel-follow") {
+		return switchService(args[0], args[1])
+	}
 	if len(args) != 2 || (args[0] != "init" && args[0] != "run" && args[0] != "promote") {
-		return fmt.Errorf("usage: locsync version | locsync init|run|promote|capture|catchup|status CONFIG.json")
+		return fmt.Errorf("usage: locsync version | locsync init|run|promote|takeover|follow|emergency-takeover|rejoin|cancel-follow|verify|seal|capture|catchup|status CONFIG.json")
 	}
 	s, err := readSettings(args[1])
 	if err != nil {
@@ -127,6 +148,13 @@ func run(args []string) error {
 			return err
 		}
 		defer lock.Close()
+		if s.Reverse != nil && s.Generation%2 == 1 {
+			cfg, rotation, err = directionTLS(s.NodeDir, s.PeerCert, s.Role == "receiver", s.TLS, true)
+			if err != nil {
+				return err
+			}
+		}
+		log.Printf("active role=%s generation=%d", s.Role, s.Generation)
 		if args[0] == "promote" {
 			return nil
 		}
@@ -135,6 +163,21 @@ func run(args []string) error {
 	defer close(stop)
 	go rotation.maintain(stop)
 	if s.Sync != nil {
+		s.state = newMonitor(s)
+		defer s.state.close()
+		if s.Role == "sender" {
+			s.out, err = s.openSpool()
+			if err != nil {
+				return err
+			}
+			defer s.out.db.Close()
+			go s.captureLoop()
+		}
+		if s.Role == "sender" && s.Backup != nil && s.Backup.Enabled {
+			go s.scheduleBackups(stop)
+		}
+		s.state.update(func(h *health) { h.Initialized = true })
+		s.state.flush()
 		return s.replicate(cfg, rotation.identity.Raw)
 	}
 	if !server {

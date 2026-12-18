@@ -1,5 +1,31 @@
 # LocSync · 更新记录 / Changelog
 
+## v0.2.0
+
+### 中文
+
+**两端需一起升级。** 数据库与文件协议已更新。保留原有配置、证书、节点目录及数据库进度。先停发送端再停接收端，替换两端程序后先启接收端。首次换向前先在原方向完成同步和核验。
+
+- systemd 部署配置 `reverse` 后，计划切换依次执行 `follow`、`takeover`。支持取消未完成的交接、应急接管和恢复追平。业务隔离与流量切换仍由运维人员控制。
+- 新增 `status` 和 `verify`。核对 GTID、表结构、表校验值及受管文件，检测备用机本地写入迹象。
+- 数据库增量进入本地持久化队列。分块发送、按序提交、累计确认。DDL 支持本机审核后处理。
+- inotify 按路径收集变化，分块核对清单。跨方向保留文件记录，增加根目录替换、异常删除和路径冲突保护。
+- 可选的本机全库备份支持按小时或每天定时执行，按天数和容量保留。新增磁盘余量检查。
+
+[中文部署与升级](README.zh-CN.md) · [接管与回切](HANDOVER.zh-CN.md)
+
+### English
+
+**Upgrade both nodes together.** Both wire protocols changed. Preserve configuration, certificates, node directories and progress. Stop the sender first, replace both binaries and start the receiver first. Verify the original direction before switching.
+
+- Configure `reverse` once for systemd. Planned switches use `follow` and `takeover`. Added cancellation before promotion, emergency takeover and rejoin. Operators control fencing and traffic.
+- Added `status` and `verify` for GTIDs, table definitions, checksums and managed files, with detection of signs of local standby writes.
+- Durable sender queue, chunked transactions, ordered commits, cumulative acknowledgements and locally reviewed DDL handling.
+- Path-based inotify updates, paged inventories and retained file history across handovers. Added root replacement, bulk deletion and path conflict checks.
+- Optional full local database backups support interval or daily schedules, retention by age and size, and disk reserve checks.
+
+[Setup and upgrades](README.md) · [Failover and failback](HANDOVER.md)
+
 ## v0.1.0
 
 ### 中文

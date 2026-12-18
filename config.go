@@ -15,6 +15,10 @@ import (
 )
 
 type fileConfig struct {
+	MaxDelete int    `json:"max_delete_count,omitempty"`
+	Percent   int    `json:"max_delete_percent,omitempty"`
+	Approve   string `json:"approve_deletions,omitempty"`
+	RootID    string `json:"approve_root,omitempty"`
 	Exclusions
 	SourcePort uint16 `json:"source_port,omitempty"`
 	Root       string `json:"root"`
@@ -23,10 +27,19 @@ type fileConfig struct {
 	Delete     bool   `json:"delete_managed"`
 }
 
-const fileProtocol = "locsync/files/2"
+const fileProtocol = "locsync/files/3"
 
 type settings struct {
-	Generation    uint64 `json:"generation"`
+	base          *settings
+	emergency     bool
+	configPath    string
+	state         *monitor
+	out           *spool
+	Service       string          `json:"service,omitempty"`
+	Reserve       int64           `json:"min_free_mb,omitempty"`
+	Backup        *backupConfig   `json:"backup,omitempty"`
+	Reverse       *reverseProfile `json:"reverse,omitempty"`
+	Generation    uint64          `json:"generation"`
 	handoff       *handoff
 	localIdentity []byte
 	fileTLS       *tls.Config
@@ -48,7 +61,7 @@ type settings struct {
 }
 
 func readSettings(path string) (settings, error) {
-	s := settings{fileOnce: new(sync.Once), TLS: defaultPolicy()}
+	s := settings{configPath: path, fileOnce: new(sync.Once), TLS: defaultPolicy()}
 	if !strings.EqualFold(filepath.Ext(path), ".json") {
 		return s, errors.New("expected .json configuration")
 	}
@@ -75,38 +88,85 @@ func readSettings(path string) (settings, error) {
 			*p = filepath.Join(filepath.Dir(path), *p)
 		}
 	}
+	if s.Service == "" {
+		s.Service = "locsync.service"
+	}
+	if !unitName.MatchString(s.Service) || s.Reserve < 0 || s.Reserve > 1<<24 {
+		return s, errors.New("invalid service or min_free_mb")
+	}
+	if s.Reserve == 0 {
+		s.Reserve = 256
+	}
+	if s.Files != nil {
+		if err := s.isolate(path); err != nil {
+			return s, err
+		}
+	}
+	if s.Backup != nil {
+		if err := s.Backup.validate(); err != nil {
+			return s, err
+		}
+		if s.Backup.Enabled && s.Sync == nil {
+			return s, errors.New("backup requires sync")
+		}
+	}
+	if s.Reverse != nil {
+		if s.Generation != 0 || s.Sync == nil {
+			return s, errors.New("reverse requires generation zero as the base and sync enabled")
+		}
+		if err := s.atGeneration(1).validateRole(); err != nil {
+			return s, errors.New("invalid reverse profile: " + err.Error())
+		}
+	}
+	err = s.validateRole()
+	return s, err
+}
+
+func (s settings) validateRole() error {
 	switch s.Role {
 	case "sender":
 		if s.TargetHost == "" || s.TargetPort == 0 || s.ListenHost != "" || s.ListenPort != 0 || s.MaxConnections != 0 {
-			return s, errors.New("invalid sender settings")
+			return errors.New("invalid sender settings")
 		}
 	case "receiver":
 		if s.ListenHost == "" || s.ListenPort == 0 || s.MaxConnections < 1 || s.MaxConnections > 65535 || s.TargetHost != "" || s.TargetPort != 0 || s.SourcePort != 0 {
-			return s, errors.New("invalid receiver settings")
+			return errors.New("invalid receiver settings")
 		}
 	default:
-		return s, errors.New("unknown role")
+		return errors.New("unknown role")
 	}
 	if f := s.Files; f != nil {
+		if f.MaxDelete < 0 || f.Percent < 0 || f.Percent > 100 {
+			return errors.New("invalid deletion limits")
+		}
+		if f.MaxDelete == 0 {
+			f.MaxDelete = 1000
+		}
+		if f.Percent == 0 {
+			f.Percent = 50
+		}
 		if _, err := f.Exclusions.compile(); err != nil {
-			return s, err
+			return err
 		}
 		if s.Role == "receiver" && (len(f.ExcludeFiles) > 0 || len(f.ExcludeDirs) > 0) {
-			return s, errors.New("set exclusions on sender only")
+			return errors.New("set exclusions on sender only")
 		}
 		if s.Sync == nil || !strings.HasPrefix(f.Root, "/") || filepath.ToSlash(filepath.Clean(f.Root)) != f.Root || f.Root == "/" || f.Debounce < 10 || f.Debounce > 60000 || f.Rescan < 10 || f.Rescan > 86400 || (s.Role == "receiver" && (s.MaxConnections < 2 || f.SourcePort != 0)) || (f.SourcePort != 0 && f.SourcePort == s.SourcePort) {
-			return s, errors.New("invalid Linux files settings")
+			return errors.New("invalid Linux files settings")
 		}
 	}
 	if s.Generation > 0 && s.Sync == nil {
-		return s, errors.New("generation requires sync")
+		return errors.New("generation requires sync")
 	}
 	if s.Sync != nil {
+		if s.Role == "receiver" && s.Reverse != nil && s.MaxConnections < 2 {
+			return errors.New("max_connections must allow a replication session and verification")
+		}
 		if err := s.Sync.validate(s.Role); err != nil {
-			return s, err
+			return err
 		}
 	}
-	return s, nil
+	return nil
 }
 func (s settings) address() string {
 	host, port := s.TargetHost, s.TargetPort

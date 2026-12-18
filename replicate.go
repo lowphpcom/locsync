@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -27,7 +28,10 @@ type message struct {
 	Position string   `json:",omitempty"`
 	Archive  *archive `json:",omitempty"`
 	Offset   int64    `json:",omitempty"`
-	Batch    *batch   `json:",omitempty"`
+	Size     int64    `json:",omitempty"`
+	More     bool     `json:",omitempty"`
+	Proof    *proof   `json:",omitempty"`
+	Problem  string   `json:",omitempty"`
 }
 type wire struct {
 	*tls.Conn
@@ -72,6 +76,9 @@ func (w wire) read(limit int64) (message, error) {
 }
 func (w wire) expect(kind string) (message, error) {
 	m, err := w.read(1 << 20)
+	if err == nil && m.Kind == "error" {
+		return m, errors.New(m.Problem)
+	}
 	if err == nil && m.Kind != kind {
 		err = fmt.Errorf("expected %s, received %s", kind, m.Kind)
 	}
@@ -79,7 +86,7 @@ func (w wire) expect(kind string) (message, error) {
 }
 
 func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
-	cfg.NextProtos = []string{s.channel("locsync/db/1")}
+	cfg.NextProtos = []string{s.channel("locsync/db/2")}
 	// Reuse the pinned peer check with the database protocol negotiated.
 	if s.Files != nil {
 		if s.Role == "sender" {
@@ -87,11 +94,7 @@ func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 			// The verification callback uses the original pinned configuration.
 			cfg.NextProtos = append(cfg.NextProtos, s.channel(fileProtocol))
 			fc.NextProtos = []string{s.channel(fileProtocol)}
-			if s.Generation == 0 {
-				go s.watchFiles(fc)
-			} else {
-				s.fileTLS = fc
-			}
+			s.fileTLS = fc
 		} else {
 			cfg.NextProtos = append(cfg.NextProtos, s.channel(fileProtocol))
 		}
@@ -99,8 +102,15 @@ func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 	if s.Role == "sender" {
 		for {
 			err := s.push(cfg, identityDER)
-			log.Printf("sync stopped: %v; retry in %ds", err, s.Sync.Retry)
-			time.Sleep(time.Duration(s.Sync.Retry) * time.Second)
+			s.state.update(func(h *health) { h.Database = fmt.Sprint(err) })
+
+			delay := time.Duration(s.Sync.Retry) * time.Second
+			if strings.Contains(fmt.Sprint(err), "DDL") || strings.Contains(fmt.Sprint(err), "handover stopped") {
+				s.state.update(func(h *health) { h.Blocked = fmt.Sprint(err) })
+				delay = max(delay, 15*time.Second)
+			}
+			log.Printf("sync stopped: %v; retry in %s", err, delay)
+			time.Sleep(delay)
 		}
 	}
 	ln, err := net.Listen("tcp", s.address())
@@ -109,6 +119,8 @@ func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 	}
 	defer ln.Close()
 	log.Println("receiver listening", ln.Addr())
+	s.state.update(func(h *health) { h.Database = "listening" })
+	s.state.flush()
 	active := make(chan struct{}, 1)
 	filesActive := make(chan struct{}, 1)
 	fileState := new(fileReceiver)
@@ -130,7 +142,7 @@ func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 				return
 			}
 			if c.ConnectionState().NegotiatedProtocol == s.channel(fileProtocol) {
-				if s.Generation > 0 && !accepted.Load() {
+				if !accepted.Load() {
 					return
 				}
 				select {
@@ -140,8 +152,42 @@ func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 					return
 				}
 				if err := s.receiveFiles(c, fileState); err != nil {
+					s.state.update(func(h *health) { h.Files = err.Error() })
 					log.Printf("files receive: %v", err)
 				}
+				return
+			}
+			w := wire{c, s.timeout()}
+			hello, err := w.read(1 << 20)
+			if err != nil {
+				return
+			}
+			w.wait = time.Duration(s.Sync.SnapshotTimeout) * time.Second
+			if hello.Kind == "verify" || hello.Kind == "seal" || hello.Kind == "cancel" {
+				select {
+				case filesActive <- struct{}{}:
+					defer func() { <-filesActive }()
+				default:
+					_ = w.send(message{Kind: "error", Problem: "files busy, retry verification"})
+					return
+				}
+				if hello.Kind != "verify" {
+					select {
+					case active <- struct{}{}:
+						defer func() { <-active }()
+					default:
+						_ = w.send(message{Kind: "error", Problem: "database busy, retry handover"})
+						return
+					}
+				}
+				if err = s.acceptProof(hello); err != nil {
+					_ = w.send(message{Kind: "error", Problem: err.Error()})
+				} else {
+					_ = w.send(message{Kind: "ack"})
+				}
+				return
+			}
+			if hello.Kind != "hello" {
 				return
 			}
 			select {
@@ -150,7 +196,14 @@ func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 			default:
 				return
 			}
-			if err := s.receive(wire{c, time.Duration(s.Sync.SnapshotTimeout) * time.Second}, &accepted); err != nil {
+			if err := s.receive(w, &accepted, hello); err != nil {
+				s.state.update(func(h *health) {
+					h.Database = err.Error()
+					if strings.Contains(err.Error(), "DDL") {
+						h.Blocked = err.Error()
+					}
+				})
+				_ = w.send(message{Kind: "error", Problem: err.Error()})
 				log.Printf("receive: %v", err)
 			}
 		}()
@@ -171,7 +224,7 @@ func (s settings) push(cfg *tls.Config, identityDER []byte) error {
 		return err
 	}
 	onlyDB := cfg.Clone()
-	onlyDB.NextProtos = []string{s.channel("locsync/db/1")}
+	onlyDB.NextProtos = []string{s.channel("locsync/db/2")}
 	c := tls.Client(raw, onlyDB)
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(s.timeout()))
@@ -197,6 +250,13 @@ func (s settings) push(cfg *tls.Config, identityDER []byte) error {
 		return errors.New("refusing full import during handover")
 	}
 	if state.Position == "" {
+		mark, err := s.out.mark()
+		if err != nil {
+			return err
+		}
+		if mark.Read != "" {
+			return errors.New("target lost progress; rebuild into a fresh node pair before reinitializing")
+		}
 		log.Println("preparing initial database snapshot")
 		a, err := s.snapshot(key)
 		if err != nil {
@@ -248,18 +308,8 @@ func (s settings) push(cfg *tls.Config, identityDER []byte) error {
 	if err != nil || !end.Contain(pos) {
 		return errors.New("destination position outside source history")
 	}
-	db, err := v.connect()
-	if err != nil {
+	if err = s.out.confirm(state.Position); err != nil {
 		return err
-	}
-	tables, err := query(db, "SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE ENGINE='Mroonga'")
-	db.Close()
-	if err != nil {
-		return err
-	}
-	source.derived = map[[2]string]bool{}
-	for _, t := range tables {
-		source.derived[[2]string{t[0], t[1]}] = true
 	}
 	if err = w.send(message{Kind: "ping"}); err != nil {
 		return err
@@ -274,37 +324,16 @@ func (s settings) push(cfg *tls.Config, identityDER []byte) error {
 	if s.fileTLS != nil {
 		s.fileOnce.Do(func() { go s.watchFiles(s.fileTLS) })
 	}
-	w.wait = s.timeout()
-	return source.consume(ctx, pos, head, false, func(b batch) error {
-		m := message{Kind: "ping"}
-		if b.GTID != "" {
-			if err := pos.Update(b.GTID); err != nil {
-				return err
-			}
-			m = message{Kind: "transaction", Batch: &b}
+	s.state.update(func(h *health) {
+		if h.Pending == 0 {
+			h.Blocked = ""
 		}
-		if err := w.send(m); err != nil {
-			return err
-		}
-		ack, err := w.expect("ack")
-		if err != nil {
-			return err
-		}
-		if ack.Position != pos.String() {
-			return errors.New("commit acknowledgement mismatch")
-		}
-		if len(b.Changes) > 0 {
-			log.Printf("replicated %s %v", b.GTID, b.Changes)
-		}
-		return nil
 	})
+	s.state.ack(state.Position)
+	w.wait = max(s.timeout(), time.Duration(v.IOTimeout)*time.Second)
+	return s.drain(w, state.Position)
 }
-
-func (s settings) receive(w wire, accepted *atomic.Bool) error {
-	hello, err := w.expect("hello")
-	if err != nil {
-		return err
-	}
+func (s settings) receive(w wire, accepted *atomic.Bool, hello message) error {
 	if len(hello.Key) != 64 {
 		return errors.New("invalid stream key")
 	}
@@ -347,24 +376,72 @@ func (s settings) receive(w wire, accepted *atomic.Bool) error {
 		return err
 	}
 	defer db.Close()
+	var saved checkpoint
+	if err = readJSON(filepath.Join(s.NodeDir, "applied.json"), &saved); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var count int
+	var ddl bool
 	w.wait = 3 * s.timeout()
 	for {
-		m, err := w.read((s.Sync.TxMB*2 + 1) << 20)
+		m, err := w.read(1 << 20)
 		if err != nil {
 			return err
 		}
 		switch m.Kind {
 		case "ping":
+			s.state.update(func(h *health) { h.SourceGTID = m.Position })
 		case "transaction":
-			if m.Batch == nil {
-				return errors.New("missing transaction")
+			if m.Size < 4 || m.Size > (s.Sync.TxMB*2+1)<<20 {
+				return errors.New("invalid transaction length")
 			}
-			pos, err = apply(db, hello.Key, pos, *m.Batch, hello.Include)
+			raw := make([]byte, m.Size)
+			if err = parts(w, raw, false); err != nil {
+				return err
+			}
+			b, e := unpack(raw, s.Sync.TxMB)
+			if e != nil {
+				return e
+			}
+			if count == 0 && saved.Stream == hello.Key {
+				g, e := binlogHead(db)
+				if e != nil {
+					return e
+				}
+				if g != saved.Local {
+					saved.LocalDrift = true
+				}
+			}
+			count++
+			if b.SchemaChange != nil {
+				ddl = true
+				pos, err = s.migrate(db, hello.Key, pos, b)
+			} else {
+				pos, err = apply(db, hello.Key, pos, b, hello.Include)
+			}
 			if err != nil {
-				return fmt.Errorf("GTID %s: %w", m.Batch.GTID, err)
+				return fmt.Errorf("GTID %s: %w", b.GTID, err)
 			}
+			s.state.update(func(h *health) { h.Blocked = "" })
 		default:
 			return errors.New("unexpected sync message")
+		}
+		s.state.ack(pos)
+		if m.More {
+			continue
+		}
+		if saved.Position != pos || saved.Stream != hello.Key {
+			if err = s.saveApplied(db, hello, pos, &saved, count, ddl); err != nil {
+				return err
+			}
+			count = 0
+			ddl = false
+		} else if m.Kind == "ping" {
+			g, e := binlogHead(db)
+			if e != nil {
+				return e
+			}
+			s.state.update(func(h *health) { h.LocalDrift = saved.LocalDrift || saved.Local != g })
 		}
 		accepted.Store(true)
 		if err = w.send(message{Kind: "ack", Position: pos}); err != nil {
@@ -399,6 +476,9 @@ func (s settings) download(w wire, a archive) error {
 		return err
 	}
 	w.SetReadDeadline(time.Now().Add(w.wait))
+	if err = space(path, s.Reserve+((a.Size-off)>>20)); err != nil {
+		return err
+	}
 	if _, err = io.CopyN(f, w.Conn, a.Size-off); err != nil {
 		return err
 	}

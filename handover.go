@@ -79,12 +79,23 @@ func (s settings) prepareHandoff() (*handoff, error) {
 		return nil, errors.New("promotion requires a completed replica and a nonempty local binlog")
 	}
 	row := rows[0]
-	return &handoff{s.Generation, row[0], row[1], generationKey(s.localIdentity, v, s.Generation), row[2]}, nil
+	h := &handoff{s.Generation, row[0], row[1], generationKey(s.localIdentity, v, s.Generation), row[2]}
+	if err = s.checkPromotion(h); err != nil {
+		return nil, err
+	}
+	if err = writeJSON(filepath.Join(s.NodeDir, "prepared-stream.json"), h.Stream); err != nil {
+		return nil, err
+	}
+	return h, nil
 }
 
 // Hold the database lock for the process lifetime. A second process using
 // this node directory cannot promote an online receiver or run a stale role.
 func (s *settings) openDirection(promote bool) (*bolt.DB, error) {
+	return s.changeDirection(promote, "")
+}
+
+func (s *settings) changeDirection(promote bool, requested string) (*bolt.DB, error) {
 	db, err := bolt.Open(filepath.Join(s.NodeDir, "direction.db"), 0600, &bolt.Options{Timeout: time.Second})
 	if err != nil {
 		return nil, fmt.Errorf("open direction state (stop the running node first): %w", err)
@@ -100,6 +111,23 @@ func (s *settings) openDirection(promote bool) (*bolt.DB, error) {
 			if err = json.Unmarshal(raw, &last); err != nil {
 				return err
 			}
+		}
+		if s.Reverse != nil {
+			next := s.atGeneration(last.Generation)
+			if last.Role != "" && next.Role != last.Role {
+				return errors.New("base role conflicts with local history")
+			}
+			if requested != "" && last.Role == "" {
+				return errors.New("start the initial replication before switching")
+			}
+			if requested != "" && requested != next.Role {
+				if last.Generation == ^uint64(0) {
+					return errors.New("generation exhausted")
+				}
+				next = s.atGeneration(last.Generation + 1)
+				promote = next.Role == "sender"
+			}
+			*s = next
 		}
 		if s.Generation < last.Generation || s.Generation-last.Generation > 1 {
 			return fmt.Errorf("invalid generation %d, last local generation is %d", s.Generation, last.Generation)
@@ -219,6 +247,9 @@ func (s settings) receivePosition(c *client.Conn, hello message) (string, error)
 			old[0][0] != prior.PreviousStream || !equalPosition(old[0][1], prior.PreviousEnd) {
 			return "", errors.New("prior receiver checkpoint missing or changed")
 		}
+	}
+	if err = s.reconcileLastACK(h); err != nil {
+		return "", err
 	}
 	if len(exists) == 0 {
 		if err = execute(c, "CREATE DATABASE IF NOT EXISTS _locsync"); err != nil {

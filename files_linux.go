@@ -40,6 +40,8 @@ type entry struct {
 	Dir         bool
 }
 type manifest struct {
+	delta map[string]bool
+	Moves map[string]bool `json:",omitempty"`
 	Exclusions
 	Root        string
 	Destination string
@@ -137,17 +139,25 @@ func (cache hashes) sum(root *os.Root, path string, info os.FileInfo) (string, e
 }
 
 // Reinstall watches before walking children. A second pass covers events during a transfer.
-func (s settings) scan(fd int, root *os.Root, cache hashes, watches map[int]bool) (manifest, error) {
+func (s settings) scan(fd int, root *os.Root, cache hashes, _ map[int]bool) (manifest, error) {
+	return s.scanPaths(fd, root, cache, map[int]string{}, manifest{}, nil)
+}
+func (s settings) scanPaths(fd int, root *os.Root, cache hashes, watches map[int]string, old manifest, dirty map[string]bool) (manifest, error) {
 	m := manifest{Root: s.Files.Root, Delete: s.Files.Delete, Exclusions: s.Files.Exclusions}
-	for wd := range watches {
-		watches[wd] = false
+	touched := map[int]bool{}
+	if dirty != nil {
+		for _, e := range old.Entries {
+			if !changedPath(e.Path, dirty) {
+				m.Entries = append(m.Entries, e)
+			}
+		}
 	}
 	users, groups := map[uint32]string{}, map[uint32]string{}
 	rules, err := m.Exclusions.compile()
 	if err != nil {
 		return m, err
 	}
-	err = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+	visit := func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -173,7 +183,8 @@ func (s settings) scan(fd int, root *os.Root, cache hashes, watches map[int]bool
 			if watchErr != nil {
 				return watchErr
 			}
-			watches[wd] = true
+			watches[wd] = path
+			touched[wd] = true
 			if path == "." {
 				return nil
 			}
@@ -206,10 +217,27 @@ func (s settings) scan(fd int, root *os.Root, cache hashes, watches map[int]bool
 		}
 		m.Entries = append(m.Entries, e)
 		return nil
-	})
+	}
+	if dirty == nil {
+		err = fs.WalkDir(root.FS(), ".", visit)
+	} else {
+		for path := range dirty {
+			if changedPath(filepath.Dir(path), dirty) {
+				continue
+			}
+			if _, e := root.Lstat(path); os.IsNotExist(e) {
+				delete(cache, path)
+				continue
+			}
+			if err = fs.WalkDir(root.FS(), path, visit); err != nil {
+				break
+			}
+		}
+	}
+	sort.Slice(m.Entries, func(i, j int) bool { return m.Entries[i].Path < m.Entries[j].Path })
 	if err == nil {
 		for wd, current := range watches {
-			if !current {
+			if !touched[wd] && (dirty == nil || changedPath(current, dirty)) {
 				_, _ = unix.InotifyRmWatch(fd, uint32(wd))
 				delete(watches, wd)
 			}
@@ -221,6 +249,7 @@ func (s settings) scan(fd int, root *os.Root, cache hashes, watches map[int]bool
 func (s settings) watchFiles(cfg *tls.Config) {
 	for {
 		err := s.watchSession(cfg)
+		s.state.update(func(h *health) { h.Files = fmt.Sprint(err) })
 		log.Printf("file watch: %v; retrying", err)
 		time.Sleep(time.Duration(s.Sync.Retry) * time.Second)
 	}
@@ -239,54 +268,51 @@ func (s settings) watchSession(cfg *tls.Config) error {
 	if err != nil {
 		return err
 	}
-	f := os.NewFile(uintptr(fd), "inotify")
-	defer f.Close()
-	changed := make(chan struct{}, 1)
-	failed := make(chan error, 1)
-	go func() {
-		buf := make([]byte, 128<<10)
-		for {
-			if _, err := f.Read(buf); err != nil {
-				failed <- err
-				return
-			}
-			// Queue overflows and renames both trigger a complete inventory.
-			select {
-			case changed <- struct{}{}:
-			default:
-			}
-		}
-	}()
-	timer := time.NewTicker(time.Duration(s.Files.Rescan) * time.Second)
-	defer timer.Stop()
+	defer unix.Close(fd)
 	cache := hashes{}
-	watches := map[int]bool{}
+	watches := map[int]string{}
+	var old manifest
+	var dirty map[string]bool
+	deadline := time.Now().Add(time.Duration(s.Files.Rescan) * time.Second)
 	for {
 		info, err := os.Stat(s.Files.Root)
 		if err != nil || !os.SameFile(original, info) {
 			return errors.New("source directory changed")
 		}
-		m, err := s.scan(fd, root, cache, watches)
+		if err = s.guardRoot(original); err != nil {
+			return err
+		}
+		m, err := s.scanPaths(fd, root, cache, watches, old, dirty)
 		if err != nil {
 			return err
 		}
 		if info, err = os.Stat(s.Files.Root); err != nil || !os.SameFile(original, info) {
 			return errors.New("source directory changed during scan")
 		}
-		if err = s.sendFiles(cfg, root, m); err != nil {
+		if err = s.pushTree(cfg, root, m, dirty != nil); err != nil {
 			return err
 		}
-		select {
-		case <-changed:
-			time.Sleep(time.Duration(s.Files.Debounce) * time.Millisecond)
-		case err := <-failed:
+		old = m
+		dirty, err = readChanges(fd, watches, deadline, time.Duration(s.Files.Debounce)*time.Millisecond)
+		if err != nil {
 			return err
-		case <-timer.C:
+		}
+		if dirty == nil {
 			cache = hashes{}
+			deadline = time.Now().Add(time.Duration(s.Files.Rescan) * time.Second)
 		}
 	}
 }
 func (s settings) sendFiles(cfg *tls.Config, root *os.Root, m manifest) error {
+	return s.pushTree(cfg, root, m, false)
+}
+func (s settings) pushTree(cfg *tls.Config, root *os.Root, m manifest, delta bool) error {
+	prev, err := s.ledger()
+	if err != nil {
+		return err
+	}
+	m = s.visible(m, prev)
+
 	d := net.Dialer{Timeout: s.timeout(), LocalAddr: &net.TCPAddr{Port: int(s.Files.SourcePort)}}
 	raw, err := d.Dial("tcp", s.address())
 	if err != nil {
@@ -299,11 +325,16 @@ func (s settings) sendFiles(cfg *tls.Config, root *os.Root, m manifest) error {
 	if err = c.Handshake(); err != nil {
 		return err
 	}
-	if err = writePacket(c, m, wait); err != nil {
+	if err = sendInventory(c, m, prev, delta, s.Generation, wait); err != nil {
 		return err
 	}
+	// Inventory comparison and fsync can take longer than a single socket operation.
+	batchWait := wait
+	if s.Sync != nil {
+		batchWait = max(wait, time.Duration(s.Sync.IOTimeout)*time.Second)
+	}
 	var need []request
-	if err = readPacket(c, &need, wait); err != nil {
+	if err = readPacket(c, &need, batchWait); err != nil {
 		return err
 	}
 	log.Printf("files: %d entries, %d requested", len(m.Entries), len(need))
@@ -351,12 +382,16 @@ func (s settings) sendFiles(cfg *tls.Config, root *os.Root, m manifest) error {
 		return err
 	}
 	var ack string
-	if err = readPacket(c, &ack, wait); err != nil {
+	if err = readPacket(c, &ack, batchWait); err != nil {
 		return err
 	}
 	if ack != "committed" {
 		return errors.New("missing file ACK")
 	}
+	if err = s.saveLedger(m, prev, true); err != nil {
+		return err
+	}
+	s.state.files(len(m.Entries))
 	log.Printf("files: committed %d entries, %d bytes sent", len(m.Entries), sent)
 	return nil
 }
@@ -516,9 +551,18 @@ type fileReceiver struct {
 
 func (s settings) receiveFiles(c *tls.Conn, state *fileReceiver) error {
 	wait := s.timeout()
-	var m manifest
-	if err := readPacket(c, &m, wait); err != nil {
+	ledger, err := s.ledger()
+	if err != nil {
 		return err
+	}
+	m, err := receiveInventory(c, ledger, s.Generation, wait)
+	if err != nil {
+		return err
+	}
+	previous := ledger.Tree
+	reversing := ledger.Sent && ledger.Generation < s.Generation
+	if previous.Root != "" && !reversing && (previous.Root != m.Root || previous.Destination != "" && previous.Destination != s.Files.Root) {
+		return errors.New("different file source")
 	}
 	rules, err := m.Exclusions.compile()
 	if err != nil {
@@ -529,6 +573,13 @@ func (s settings) receiveFiles(c *tls.Conn, state *fileReceiver) error {
 		return err
 	}
 	defer root.Close()
+	stRoot, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	if err = s.guardRoot(stRoot); err != nil {
+		return err
+	}
 	if err = directory(root, staging, 0700, os.Geteuid(), os.Getegid()); err != nil {
 		return err
 	}
@@ -541,22 +592,7 @@ func (s settings) receiveFiles(c *tls.Conn, state *fileReceiver) error {
 	if err != nil || int(si.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() || si.Mode().Perm() != 0700 {
 		return errors.New("staging directory replaced")
 	}
-	statePath := filepath.Join(s.NodeDir, "managed-files.json")
-	if s.Generation != 0 {
-		statePath = filepath.Join(s.NodeDir, fmt.Sprintf("managed-files-%d.json", s.Generation))
-	}
-	var previous manifest
-	data, err := os.ReadFile(statePath)
-	if err == nil {
-		if err = json.Unmarshal(data, &previous); err != nil {
-			return err
-		}
-		if previous.Root != m.Root || previous.Destination != "" && previous.Destination != s.Files.Root {
-			return errors.New("different file source")
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
+
 	if time.Now().After(state.expires) {
 		state.cache = hashes{}
 		state.expires = time.Now().Add(time.Duration(s.Files.Rescan) * time.Second)
@@ -565,19 +601,38 @@ func (s settings) receiveFiles(c *tls.Conn, state *fileReceiver) error {
 	o := owners{map[string]int{}, map[string]int{}}
 	current := map[string]bool{".": true}
 	renamed := renameSources(previous, m)
+	if reversing {
+		renamed = m.Moves
+	}
+	var conflicts []string
+	blocked := map[string]bool{}
+	if reversing {
+		if err = s.checkReverse(root, previous, m, cache); err != nil {
+			return err
+		}
+	}
 	var need []request
 	for i, e := range m.Entries {
 		if !safePath(e.Path) || rules.excluded(e.Path, e.Dir) || current[e.Path] || !current[filepath.Dir(e.Path)] || e.Mode > 0777 || e.Size < 0 {
 			return fmt.Errorf("invalid manifest path %q", e.Path)
 		}
 		current[e.Path] = true
+		if blocked[filepath.Dir(e.Path)] {
+			blocked[e.Path] = true
+			continue
+		}
 		uid, gid, err := o.ids(e)
 		if err != nil {
 			return err
 		}
+		if m.delta != nil && !m.delta[e.Path] {
+			continue
+		}
 		if e.Dir {
 			if info, err := root.Lstat(e.Path); err == nil && !info.IsDir() {
-				return fmt.Errorf("destination type conflict: %s", e.Path)
+				conflicts = append(conflicts, e.Path)
+				blocked[e.Path] = true
+				continue
 			} else if err != nil && !os.IsNotExist(err) {
 				return err
 			}
@@ -589,7 +644,9 @@ func (s settings) receiveFiles(c *tls.Conn, state *fileReceiver) error {
 		info, err := root.Lstat(e.Path)
 		if err == nil {
 			if !info.Mode().IsRegular() {
-				return fmt.Errorf("destination type conflict: %s", e.Path)
+				conflicts = append(conflicts, e.Path)
+				blocked[e.Path] = true
+				continue
 			}
 			st := info.Sys().(*syscall.Stat_t)
 			if info.Size() == e.Size && info.Mode().Perm() == os.FileMode(e.Mode) && int(st.Uid) == uid && int(st.Gid) == gid {
@@ -613,6 +670,16 @@ func (s settings) receiveFiles(c *tls.Conn, state *fileReceiver) error {
 		}
 		need = append(need, request{i, off})
 	}
+	if err = s.deleteGuard(previous, m, current, renamed, rules); err != nil {
+		return err
+	}
+	var needed int64
+	for _, q := range need {
+		needed += m.Entries[q.Index].Size - q.Offset
+	}
+	if err = space(filepath.Join(s.Files.Root, staging), s.Reserve+(needed>>20)); err != nil {
+		return err
+	}
 	sort.SliceStable(need, func(i, j int) bool { return m.Entries[need[i].Index].Size < m.Entries[need[j].Index].Size })
 	if err = writePacket(c, need, wait); err != nil {
 		return err
@@ -635,11 +702,14 @@ func (s settings) receiveFiles(c *tls.Conn, state *fileReceiver) error {
 	if err = readPacket(c, &commit, wait); err != nil {
 		return err
 	}
+	if now, err := os.Stat(s.Files.Root); err != nil || !os.SameFile(stRoot, now) {
+		return errors.New("destination root replaced during transfer")
+	}
 	if commit != "publish" {
 		return errors.New("missing file commit")
 	}
 	for _, e := range m.Entries {
-		if !e.Dir {
+		if !e.Dir || blocked[e.Path] || m.delta != nil && !m.delta[e.Path] {
 			continue
 		}
 		uid, gid, err := o.ids(e)
@@ -654,6 +724,9 @@ func (s settings) receiveFiles(c *tls.Conn, state *fileReceiver) error {
 		if err = publishOne(root, stage, m.Entries[q.Index], o); err != nil {
 			return err
 		}
+	}
+	if len(conflicts) > 0 {
+		return fmt.Errorf("destination type conflict (%d): %s; other files published", len(conflicts), conflicts[0])
 	}
 	for path := range cache {
 		if !current[path] {
@@ -706,16 +779,10 @@ func (s settings) receiveFiles(c *tls.Conn, state *fileReceiver) error {
 		}
 	}
 	m.Destination = s.Files.Root
-	data, err = json.Marshal(m)
-	if err != nil {
+	if err = s.saveLedger(m, ledger, false); err != nil {
 		return err
 	}
-	if err = os.WriteFile(statePath+".tmp", data, 0600); err != nil {
-		return err
-	}
-	if err = os.Rename(statePath+".tmp", statePath); err != nil {
-		return err
-	}
+	s.state.files(len(m.Entries))
 	log.Printf("files: committed %d entries, received %d files", len(m.Entries), len(need))
 	return writePacket(c, "committed", wait)
 }

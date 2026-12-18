@@ -149,10 +149,11 @@ func (s sourceConfig) initialize(db *bolt.DB, head string) (mysql.GTIDSet, error
 }
 
 type batch struct {
-	GTID    string
-	Format  []byte
-	Events  [][]byte
-	Changes map[string]int
+	SchemaChange *change `json:",omitempty"`
+	GTID         string
+	Format       []byte
+	Events       [][]byte
+	Changes      map[string]int
 }
 
 func (s sourceConfig) store(db *bolt.DB, b batch, pos mysql.GTIDSet) error {
@@ -236,7 +237,7 @@ func (s sourceConfig) consume(ctx context.Context, pos mysql.GTIDSet, head strin
 	var b batch
 	var size int64
 	var statement int
-	var crc, standalone bool
+	var crc, standalone, ddl bool
 	lastBeat := time.Now()
 	for {
 		if once && pos.Contain(end) {
@@ -267,7 +268,8 @@ func (s sourceConfig) consume(ctx context.Context, pos mysql.GTIDSet, head strin
 				return errors.New("incomplete transaction or missing format")
 			}
 			standalone = e.IsStandalone()
-			if e.IsDDL() || (standalone && s.selected == nil) {
+			ddl = e.IsDDL()
+			if (ddl || standalone) && s.selected == nil {
 				return fmt.Errorf("DDL or standalone GTID %s requires review", e.GTID.String())
 			}
 			if prev := pos.(*mysql.MariadbGTIDSet).Sets[e.GTID.DomainID]; prev != nil && prev.SequenceNumber >= e.GTID.SequenceNumber {
@@ -332,6 +334,12 @@ func (s sourceConfig) consume(ctx context.Context, pos mysql.GTIDSet, head strin
 		case *r.XIDEvent:
 			finished = true
 		case *r.QueryEvent:
+			if ddl && b.GTID != "" && len(b.Events) == 0 {
+				b.SchemaChange = identify(e.Schema, e.Query)
+				finished = true
+				ddl = false
+				break
+			}
 			switch strings.ToUpper(strings.TrimSpace(string(e.Query))) {
 			case "BEGIN":
 			case "COMMIT":

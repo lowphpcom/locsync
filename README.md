@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md) · [MIT License](LICENSE)
 
-**[v0.1.0](https://github.com/lowphpcom/locsync/releases/tag/v0.1.0)** adds manual failover and failback. Run `./locsync version` on both hosts before switching. [Release notes](CHANGELOG.md) · [Handover guide](HANDOVER.md)
+**v0.2.0** adds `follow` and `takeover` for systemd deployments. Run one command per host. [Setup and switching order](HANDOVER.md) · [Release notes](CHANGELOG.md)
 
 LocSync is a companion sync tool for the **WNMP ecosystem**. We recommend using LocSync with WNMP to replicate MariaDB databases and website files across servers.
 
@@ -28,10 +28,36 @@ A typical deployment serves traffic on A and keeps B ready in another location. 
 | Phase | Resource use and operational impact |
 | --- | --- |
 | Initial copy | Export, compression, checksums and import consume CPU, disk I/O and bandwidth. Schedule the first copy off peak and reserve space for snapshots and logs. |
-| Database changes | With standard asynchronous replication, application commits do not wait for a remote LocSync acknowledgement. MariaDB still writes and serves the binlog. LocSync waits for each transaction's acknowledgement, so network round trips and receiver write speed affect catch-up. |
-| File changes | A persistent inotify watch triggers inventory scans after events are batched. Only requested files are transferred. Periodic rescans still run when idle, every 30 minutes in the templates. Cost depends on file count, change rate and file sizes. |
+| Database changes | With standard asynchronous replication, application commits do not wait for a remote LocSync acknowledgement. MariaDB writes and serves the binlog. LocSync persists transactions locally and sends them in windows. The receiver commits each in order and acknowledges the committed prefix. |
+| File changes | Linux inotify watches the directory. LocSync batches events, compares inventories and transfers new or modified files as needed. |
 
 Compare peak commit latency, CPU, disk I/O and bandwidth before and after deployment. Track both GTID positions and the last completed file batch. An accidental database deletion also reaches the replica. Retain independent historical backups for point-in-time recovery.
+
+## Scheduled full database backups
+
+Configure the top-level `backup` object in `config.json` and restart LocSync. Backups are off by default. Only the active sender runs them, using its local settings. Enable backups on both hosts if the standby should take over the schedule when promoted.
+
+**Every 6 hours, with 7 days of retention**. The first run starts immediately when no backup exists. Subsequent intervals start at the last successful completion. Use `24` for a 24-hour interval.
+
+```json
+{
+  "backup": { "enabled": true, "interval_hours": 6, "keep_days": 7 }
+}
+```
+
+**Daily at 03:00 UTC+08:00**. Replace `interval_hours` with `daily_at`, including the UTC offset. If the first startup is after today's scheduled time, the first backup runs immediately.
+
+```json
+{
+  "backup": { "enabled": true, "daily_at": "03:00+08:00", "keep_days": 7 }
+}
+```
+
+LocSync runs local `mariadb-dump --all-databases` independently of `sync.include`. The dump includes privilege tables and LocSync progress. Protect these files and test restores in isolation. Concurrent writes to nontransactional tables can affect consistency.
+
+Archives are local to `node_dir/backups/` (normally `node/backups/`) with UTC timestamps and a `.sql.gz` extension. Keep the node directory outside the synced tree. Backups use `sync.snapshot_timeout_seconds` and `sync.max_snapshot_mb`. LocSync removes expired archives only after verifying gzip integrity and publishing a new backup. Failed backups retry after five minutes. Arrange off-site storage separately.
+
+Set `backup.max_total_mb` to cap completed archives by size. Zero selects age-based retention only. Cleanup always keeps the latest successful archive, even when it exceeds the cap. Initial snapshots and scheduled dumps run one at a time. The top-level `min_free_mb` defaults to 256 and is checked before large writes and queue updates. Sizes use MiB. Reserve additional room for temporary files, imports and filesystem overhead.
 
 ## Quick start
 
@@ -139,6 +165,21 @@ Check the receiver's committed source position below and compare it with `SELECT
 SELECT gtid FROM _locsync.progress WHERE id = 1;
 ```
 
+## Monitoring and upgrades
+
+```sh
+cd /opt/locsync
+./locsync status config.json
+# On the sender after pausing writes on both nodes and waiting for catch-up
+./locsync verify config.json
+```
+
+- `status` prints JSON. `SourceGTID`, `ReadGTID` and `AppliedGTID` identify the source head, captured position and last applied position. The receiver learns the head from heartbeats. `Pending` and `QueueBytes` measure unacknowledged work on the sender. `ObservedCaughtUp` describes the last observed database progress only.
+- Inspect `Files`, `FileCommit`, `Backup` and `LastBackup`. `Heartbeat`, `Updated` and `FileCommit` use Unix seconds. The command exits nonzero on disconnect, stale state, `Blocked`, `CaptureError`, `LocalDrift` or file and backup failures. Use that result in monitoring and inspect `journalctl -u locsync -n 50`.
+- `verify` compares GTIDs, selected table definitions, `CHECKSUM TABLE ... EXTENDED` results and the managed files against confirmed inventories. Grant appropriate access and plan for full table and file reads. Check accounts, external dependencies and other database objects separately. See the [handover guide](HANDOVER.md) for switching.
+- **When upgrading from v0.1.0**, preserve the configurations, pairing, node directories and database progress. Both wire protocols changed. Stop the sender first, then the receiver. Replace both binaries and start in reverse order. Complete and verify replication in the current direction first. Existing manual switches retain their generation and use the manual workflow.
+- Keep the node directory separate from the synchronized tree. Store configuration and pairing certificates outside it. Initial file publication waits for database initialization and position acknowledgement.
+
 ## Database scope and recovery
 
 The [default sender configuration](sender/config.json) sets `sync.include` to `{}`. LocSync takes a full snapshot of all application databases on the first run and then streams incremental changes. No additional configuration file is needed.
@@ -158,13 +199,36 @@ To limit replication, edit `sync.include` before the first run. An empty array s
 - Use InnoDB application tables. Unsupported storage engines stop the dump. Whole-database dumps include views, triggers, routines and events. If any table list is nonempty, the entire dump skips routines and events. Include dependent tables and check plugins and definer accounts.
 - The sender uses `--single-transaction` and `--master-data=2` and reads the GTID from the dump. Avoid DDL during the snapshot. A short global read lock is possible. The receiver checks gzip and SHA-256 before importing. Interrupted transfers resume by byte offset.
 - The receiver replays row events and updates `_locsync.progress` in the same transaction. Write application changes only on the sender. Retain the source binlog throughout the dump, transfer, import and any outage.
-- **DDL is not automatically replayed.** DDL, unsupported events and incompatible positions can pause replication, including events outside a table filter. Inspect receiver logs for conflicts and size `max_allowed_packet` for Base64 expansion.
+- Handle DDL as described below. Unknown events, purged logs and incompatible positions pause replication. Size `max_allowed_packet` for Base64 expansion during MariaDB replay.
 - If an import fails after SQL execution starts, an empty GTID blocks a blind retry. Inspect the partial import and prepare a fresh empty target. Do not clear the progress table to bypass this check.
 - The stream identity includes the original sender pairing certificate, socket path and database selection. Plan reinitialization before changing them. Protect the node directory, which also holds temporary snapshots and state.
 
+### Disconnects and catch-up
+
+After the initial position is established, the sender continues capture into `node_dir/outbox.db` across disconnects and resumes from durable progress on restart. The receiver acknowledges only consecutive committed transactions. `sync.queue_mb` defaults to 2048 and limits queued payload bytes. File allocation adds overhead and may remain after draining. Capture pauses and retries from its checkpoint if the queue fills or free space runs low. Monitor `OldestBinlog` and retain enough source logs for outages.
+
+`sync.window_transactions` and `sync.window_mb` default to 64 and 8. Larger individual transactions up to `max_transaction_mb` travel alone in chunks. `sync.io_timeout_seconds` defaults to 300 and governs local database I/O, cumulative acknowledgement waits and file batch processing waits. The receiver commits each transaction independently. Reconnects resume at the committed position. LocSync probes cached snapshots for resumability before reuse. When required logs or progress are missing, preserve both copies and rebuild from the agreed authoritative copy using new node directories and an empty target.
+
+### Schema changes
+
+On DDL, the receiver pauses before acknowledging that GTID and logs the database, GTID and digest. Later events can still queue. Check the original change, subscription scope and dependencies. An administrator can add the reviewed local SQL for that GTID under the receiver's `sync.ddl` and restart the receiver. Merge this example into `sync`.
+
+```json
+{
+  "ddl": {
+    "0-141-11": {
+      "database": "site",
+      "sql": "create table later(id int primary key) engine=InnoDB"
+    }
+  }
+}
+```
+
+LocSync only executes locally approved `CREATE TABLE` and `ALTER TABLE` statements matching the database and exact original statement digest. The DDL marker carries the digest. For other operations, manual migrations or interrupted DDL, independently verify the target schema and data first. Once the change has been applied or confirmed irrelevant to the subscription, replace `sql` with `applied_sha256` containing the logged digest and restart the receiver. This acknowledges the event. Never use it to skip an incomplete migration. After catch-up pause writes, run `verify` and remove used entries.
+
 ## Directory sync
 
-The sender watches one tree and sends a complete inventory, including empty directories. The receiver requests missing or changed files. LocSync queues changes during transfer and rescans periodically or after inotify overflow. Each file is verified with SHA-256 and replaced atomically. The directory tree can briefly contain files from different batches.
+The first inventory is sent in chunks and includes empty directories. After that, LocSync groups inotify events, scans affected paths or subtrees and sends inventory differences. The receiver requests missing or changed files. Each file is verified with SHA-256 and replaced atomically. The directory tree can briefly contain files from different batches.
 
 Example **sender** configuration fragment. The shipped exclusions are empty.
 
@@ -188,6 +252,13 @@ Example **sender** configuration fragment. The shipped exclusions are empty.
 - A recognized rename cleans up the unchanged old path after the new path is available, even with deletes off. Detection uses device, inode and birth time. Where identity is ambiguous, including hard links or missing birth times, ordinary deletion rules apply.
 - Use existing user and group names on both hosts. Ordinary permission bits and modification times are applied to transferred files. Symlinks and special files stop the scan. ACLs, extended attributes and hard-link relationships are not replicated. Keep `node_dir` outside the tree and deny web access to the reserved `.locsync-partial` directory.
 
+### Deletion guards and conflicts
+
+- Both nodes persist confirmed inventories and handover information in `node_dir/inventory.json`. Switching checks the common inventory and suppresses unchanged retained files on the new sender. A file/directory conflict permits unrelated files to publish but blocks acknowledgement until resolved.
+- A changed root identity pauses file sync. Inspect the disk and mount first. For an intentional change, set `files.approve_root` on the affected host to the logged identifier and restart.
+- The receiver pauses a deletion batch if its new inventory is empty, the count exceeds `files.max_delete_count` (default 1000), or the old inventory had at least 10 entries and the removal rate exceeds `files.max_delete_percent` (default 50). After reviewing the affected paths, set `files.approve_deletions` on the receiver to the logged value and restart. It is tied to the generation and inventories. Remove temporary approval fields after use.
+- Keep state with the correct replica. Full reconciliation runs on startup, on the periodic check, after a lost watch and after queue overflow.
+
 ## Running as a service
 
 Stop any foreground copies first. From the repository directory, install the [systemd unit](deploy/locsync.service) on each host. Set `role=receiver` on the receiver. For database-only mode omit the two commands that install the drop-in directory and file. Adjust the bind paths in the [sender](deploy/sender-files.conf) and [receiver](deploy/receiver-files.conf) drop-ins if you change the default root.
@@ -202,7 +273,9 @@ systemctl enable --now locsync
 journalctl -u locsync -f
 ```
 
-Keep `max_connections` at least 2 for both streams. If using fixed ports, give `files.source_port` a different value from the database source port. Align `max_snapshot_mb`, `max_transaction_mb` and `snapshot_timeout_seconds` with the workload on both hosts. Upgrade both nodes together.
+The top-level `service` defaults to `locsync.service`. Quick switching manages it with `/usr/bin/systemctl`. Use absolute paths to the binary and JSON in the service command. Follow the [handover guide](HANDOVER.md) to prepare directory mounts on both hosts before enabling role changes.
+
+Keep `max_connections` at least 2 for file sync or live verification. If using fixed ports, give `files.source_port` a different value from the database source port. Align `max_snapshot_mb`, `max_transaction_mb` and `snapshot_timeout_seconds` with the workload on both hosts. In status output, `SecondsSinceAck` counts seconds since the last database acknowledgement. A value of -1 means none has arrived yet. Upgrade both nodes together.
 
 ## License
 

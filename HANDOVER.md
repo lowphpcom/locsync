@@ -4,40 +4,62 @@
 
 A is the original primary and B is the remote standby. Reverse replication **swaps the roles and starts a new one-way stream**. Operators control the handover. LocSync does not elect a primary, fence a failed host, enable application writes or change DNS.
 
-| Top-level `generation` | A | B | Run `promote` once on |
-| --- | --- | --- | --- |
-| 0 (default) | sender | receiver | Neither. Pair the nodes and complete the initial copy. |
-| 1 | receiver | sender | B before accepting writes |
-| 2 | sender | receiver | A before resuming writes |
+## Quick switch (v0.2.0, systemd)
 
-Increment the generation by one on both hosts for each switch. Reuse it on restarts. Never reset it to zero. LocSync holds an exclusive lock on `node_dir/direction.db` and stores the local role, generation and handover checkpoint there. Preserve the entire node directory, peer certificate and `_locsync.progress`. Do not repeat `init`.
+After setup, run **one command per host** from `/opt/locsync`. Pause application writes on the old primary and let replication catch up, including files. Then work from left to right.
 
-## Prepare both hosts
+| Goal | First, make the old primary receive | Then promote the new primary |
+| --- | --- | --- |
+| Move to B | On A run `./locsync follow config.json` | On B run `./locsync takeover config.json` |
+| Return to A | On B run `./locsync follow config.json` | On A run `./locsync takeover config.json` |
 
-- Upgrade both nodes to the same version and complete generation 0. Existing configurations default to zero. Use distinct MariaDB server IDs. Both databases need a nonempty GTID position, binary logging, `ROW` and `FULL`. Install both `mariadb` and `mariadb-dump` on each host. Retain binlogs for the anticipated outage and catch-up period.
-- **Prevent local application writes on the standby before promotion.** Prepare the application, certificates, grants, scheduled jobs and external dependencies. Keep writers disabled. If you filter tables, confirm that the standby has all the data needed to serve traffic. Rebuild derived Mroonga indexes through the application.
-- Start from the [sender](sender/config.json) or [receiver](receiver/config.json) template for the new role. Preserve each machine's own `node_dir`, `peer_cert`, socket, credentials and directory paths. Never swap private keys. Prepare and review the next JSON configuration on each host in advance.
+With writes paused, `follow` compares GTIDs, subscribed table definitions and checksums, and confirmed file inventories against local files. The standby saves the handover record and the former primary starts listening. `takeover` rechecks that record and the local log position, starts reverse replication and verifies both nodes again. Both commands manage the local service and generation. Preserve the original JSON, certificates, entire node directory and `_locsync.progress`.
 
-## Promote B and catch up A when it returns
+**Wait for the second command to succeed and print `verified` before allowing writes on the new primary.** Test the application before routing traffic. Keep writers on the former primary disabled, including scheduled jobs, background workers and maintenance sessions. LocSync leaves application fencing, database global settings and DNS under operator control. Schedule a maintenance window for full scans of managed tables and files.
 
-1. **Stop writes on A and fence the old primary.** For a planned switch, leave LocSync running until `SELECT @@gtid_binlog_pos;` on A matches `SELECT gtid FROM _locsync.progress WHERE id=1;` on B. Verify the last file batch and critical files. Then stop both LocSync services. During an outage, prevent A from restarting writers or its old service on recovery. Review B's last successful position and possible data loss. Asynchronous commits may still be in transit.
-2. **Change configurations.** On B use the sender template with `"generation": 1`, `"role": "sender"`, A's destination address and port, the dump tool and a unique replication client ID. Preserve the original sender's `sync.include` including array order, and its file exclusions. On A use the receiver template with `"generation": 1`, `"role": "receiver"`, a reachable listening address and port and the `mariadb` client path. With the original pairing filenames, A still trusts `receiver.crt` and B still trusts `sender.crt`. If A is offline, configure it when it returns while keeping it fenced.
-3. **Before B accepts any new writes**, stop its LocSync service and run the following command once on B using the new configuration.
+### When A is offline
 
-```sh
-cd /opt/locsync
-./locsync promote config.json
+1. Fence A so that it cannot resume writes. Run `./locsync status config.json` on B and review the last acknowledged GTID, file batch and possible loss of recent commits. A disconnected node returns a nonzero status.
+2. After fencing A and accepting possible asynchronous data loss, run `./locsync emergency-takeover config.json` on B. It checks the locally recorded progress, binlog and files. Success confirms startup of the emergency sender. A cannot be checked while offline. Only then allow B to accept writes.
+3. When A returns, keep its writers disabled and run `./locsync rejoin config.json` there. Wait for B → A to catch up. Unreplicated commits on A block the handover. Pause writes on B before following the second row of the table to switch back.
+
+### Recovering a stalled handover
+
+- If verification fails, `follow` attempts to restart the prior direction. Inspect `./locsync status config.json` and `journalctl -u locsync -n 50`. Resolve backlog, schema changes and file conflicts first.
+- To cancel after `follow` succeeds but before the standby takes over, run `./locsync cancel-follow config.json` on the former primary. The peer must still receive in the previous generation and both datasets and inventories must match. If the new primary has accepted writes, maintain one writer and never force an old generation.
+- A timeout during `takeover` or `rejoin` may occur after the role changes. Keep writes paused and check both nodes. Fix the error and repeat the same operation. Repeating the same role reuses the generation and checkpoint.
+- For `handover stopped`, `LocalDrift`, diverging positions or missing logs, preserve both copies and reconcile differences offline. Never edit positions or discard state. If resumption is impossible, agree on the authoritative copy, merge any required changes offline and initialize a fresh empty instance.
+
+### One-time setup
+
+1. Use the same LocSync release and the supplied systemd unit on both hosts. Install `mariadb` and `mariadb-dump`, use distinct MariaDB server IDs, enable binary logging with `ROW` and `FULL` and confirm nonempty GTIDs. Prepare the application, grants, certificates and index rebuild procedure on both hosts. Keep the original role, `"generation": 0` and pairing on each host. Add a top-level `reverse` field to each `config.json`. Replace A's example address, ports, tool paths and replication client ID as needed. Allow B to reach A.
+
+Add on A
+
+```json
+"reverse": {
+  "listen_host": "10.0.0.1", "listen_port": 19443,
+  "max_connections": 32, "tool": "/usr/local/mariadb/bin/mariadb"
+}
 ```
 
-The command records the last position applied from A and the starting point in B's own binlog. Look for `prepared generation 1` and retain both values. The command exits after recording the checkpoint. If B has already accepted writes, stop and reconcile data first. Recording the starting point late would skip those changes.
+Add on B
 
-4. **Start the new direction.** For systemd deployments, replace each host's `files.conf` with the appropriate [sender](deploy/sender-files.conf) or [receiver](deploy/receiver-files.conf) drop-in. Verify read access on the sender and write access on the receiver. Run `systemctl daemon-reload` and `systemctl start locsync`, or use `./locsync run config.json` in the foreground. Start A first if it is available. If A is offline, B retries. Verify the application and data on B before directing writes and traffic there. Keep A fenced while cached DNS records may still direct clients to it.
-5. **Verify catch-up.** B connects to A. The first handover checks the previous stream identity and A's current GTID. Once accepted, replication starts at B's saved position from step 3 without importing a full dump over A. Look for `accepted generation 1` on A. Compare B's `@@gtid_binlog_pos` with A's `_locsync.progress.gtid`. File reconciliation starts after the database handover handshake. Each generation uses a separate inventory. The first inventory preserves destination-only paths. Check `files: committed` on both hosts and verify critical file contents.
+```json
+"reverse": {
+  "target_host": "10.0.0.1", "target_port": 19443,
+  "source_port": 0, "file_source_port": 0,
+  "tool": "/usr/local/mariadb/bin/mariadb-dump",
+  "server_id": 10087, "retry_seconds": 5, "include": {},
+  "exclude_files": [], "exclude_dirs": []
+}
+```
 
-## Return traffic to A
+2. Match B's `reverse.include`, file exclusions and deletion policy to A's scope. Each node uses its own `files.delete_managed`. For directory sync, install [receiver-files.conf](deploy/receiver-files.conf) as `files.conf` on both hosts, adjust the path and run `systemctl daemon-reload`. This grants the sender process write access to the directory as well.
+3. Run `systemctl restart locsync` on each host and verify initial catch-up. Preserve the node directory. Use only the commands in the table for subsequent switches. They handle promotion internally. If you have already switched manually to a nonzero generation, continue with the manual workflow below and preserve the state.
 
-Pause application writes on B, allow B → A to catch up and verify files. Stop both LocSync services. Restore the original roles, network settings and systemd mounts with **generation 2 on both hosts**. Run `./locsync promote config.json` once on A. Start B as receiver, then A as sender. Verify positions and files in the A → B direction before returning traffic to A. Keep application writes disabled on B.
+## Manual mode without reverse
 
-## If handover stops
+For foreground runs and existing manually switched nodes, pause application writes and wait for catch-up. Stop the old sender while the receiver stays online. Run `./locsync seal config.json` on the old sender with its current configuration. Stop the receiver after verification succeeds. Planned manual switches also require this handover record.
 
-If you see `handover stopped`, keep a single writer and preserve the data, logs and backups on both hosts. Divergent GTIDs, extra commits on the old primary, purged binlogs, changed filters or a late promotion checkpoint require manual review. Matching GTIDs cannot detect writes made outside the binlog. Do not edit positions, discard state or enable dual writes. If safe continuation is impossible, reconcile required changes offline and initialize a fresh empty instance from the agreed authoritative copy.
+Increment `generation` on both hosts. Use the new [sender](sender/config.json) and [receiver](receiver/config.json) templates to adjust networking, tools and systemd mounts. Preserve each node's identity, socket, directories and replication scope. Run `./locsync promote config.json` once on the new primary. Start the new receiver, then the sender. When caught up, run `./locsync verify config.json` on the sender and confirm success before allowing writes. Repeat the sequence for failback, incrementing by one each time. The emergency commands require quick switching to be configured in advance.

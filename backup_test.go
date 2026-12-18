@@ -1,0 +1,116 @@
+package main
+
+import (
+	"compress/gzip"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+)
+
+func TestBackupSchedule(t *testing.T) {
+	b := backupConfig{Enabled: true, Keep: 7, Interval: 6}
+	now := time.Date(2026, 1, 1, 18, 0, 0, 0, time.UTC)
+	if b.validate() != nil || !b.next(now, time.Time{}).Equal(now) || !b.next(now, now.Add(-time.Hour)).Equal(now.Add(5*time.Hour)) {
+		t.Fatal("interval")
+	}
+	b.Daily = "03:00+08:00"
+	if b.validate() == nil {
+		t.Fatal("ambiguous schedule")
+	}
+	b.Interval = 0
+	if b.validate() != nil {
+		t.Fatal("daily schedule")
+	}
+	for _, last := range []time.Time{{}, now.Add(-23 * time.Hour)} {
+		if !b.next(now, last).Equal(now.Add(time.Hour)) {
+			t.Fatal("wrong UTC offset")
+		}
+	}
+	if !b.next(now.Add(2*time.Hour), now.Add(time.Hour)).Equal(now.Add(25 * time.Hour)) {
+		t.Fatal("duplicate daily dump")
+	}
+	if b.next(now.Add(2*time.Hour), time.Time{}).After(now.Add(2 * time.Hour)) {
+		t.Fatal("missed first daily backup")
+	}
+	for _, d := range []string{"", "25:00Z", "10:00", "10:00+08:60"} {
+		b.Daily = d
+		if b.validate() == nil {
+			t.Fatal(d)
+		}
+	}
+}
+
+func TestBackupCycle(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux dump stub")
+	}
+	node := t.TempDir()
+	tool := filepath.Join(node, "dump")
+	s := settings{NodeDir: node, Backup: &backupConfig{Enabled: true, Interval: 6, Keep: 1}, Sync: &syncConfig{Tool: tool, MaxMB: 1, SnapshotTimeout: 5, Include: selection{"selected": {"one"}}}}
+	s.Files = &fileConfig{Root: node}
+	if _, err := s.backupDir(); err == nil {
+		t.Fatal("allowed public path")
+	}
+	s.Files = nil
+	dir, err := s.backupDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, "locsync-full-20000101T010000.000000000Z.sql.gz")
+	other := filepath.Join(dir, "manual.sql.gz")
+	for _, p := range []string{old, other} {
+		if err = os.WriteFile(p, []byte("previous"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTool := func(script string) {
+		if err = os.WriteFile(tool, []byte("#!/bin/sh\n"+script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTool("echo partial; exit 1")
+	if _, err = s.backupCycle(); err == nil {
+		t.Fatal("accepted failed dump")
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 2 {
+		t.Fatal("old archive removed or partial dump left")
+	}
+	writeTool(`test "$2" = "--all-databases" || exit 1
+echo 'SELECT 1;'`)
+	next, err := s.backupCycle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(old); !os.IsNotExist(err) {
+		t.Fatal("expired backup survived")
+	}
+	if _, err = os.Stat(other); err != nil {
+		t.Fatal("manual backup removed")
+	}
+	last, err := backupHistory(dir, time.Time{})
+	if err != nil || !next.Equal(last.Add(6*time.Hour)) {
+		t.Fatal("timestamp not persisted")
+	}
+	f, err := os.Open(filepath.Join(dir, "locsync-full-"+last.Format(backupLayout)+".sql.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gz.Close()
+	data, err := io.ReadAll(gz)
+	if err != nil || string(data) != "SELECT 1;\n" {
+		t.Fatal("invalid archive")
+	}
+	writeTool("exit 1")
+	if due, err := s.backupCycle(); err != nil || !due.Equal(next) {
+		t.Fatal("restart repeated backup")
+	}
+}

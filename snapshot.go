@@ -55,21 +55,41 @@ func (f selection) includes(db, table string) bool {
 }
 
 type syncConfig struct {
-	Socket          string    `json:"socket"`
-	User            string    `json:"user"`
-	Password        string    `json:"password"`
-	Tool            string    `json:"tool"`
-	ServerID        uint32    `json:"server_id"`
-	Include         selection `json:"include"`
-	Retry           int       `json:"retry_seconds"`
-	SnapshotTimeout int       `json:"snapshot_timeout_seconds"`
-	MaxMB           int64     `json:"max_snapshot_mb"`
-	TxMB            int64     `json:"max_transaction_mb"`
+	QueueMB         int64                `json:"queue_mb,omitempty"`
+	Window          int                  `json:"window_transactions,omitempty"`
+	WindowMB        int64                `json:"window_mb,omitempty"`
+	IOTimeout       int                  `json:"io_timeout_seconds,omitempty"`
+	DDL             map[string]migration `json:"ddl,omitempty"`
+	Socket          string               `json:"socket"`
+	User            string               `json:"user"`
+	Password        string               `json:"password"`
+	Tool            string               `json:"tool"`
+	ServerID        uint32               `json:"server_id"`
+	Include         selection            `json:"include"`
+	Retry           int                  `json:"retry_seconds"`
+	SnapshotTimeout int                  `json:"snapshot_timeout_seconds"`
+	MaxMB           int64                `json:"max_snapshot_mb"`
+	TxMB            int64                `json:"max_transaction_mb"`
 }
 
 func (v *syncConfig) validate(role string) error {
 	if !(filepath.IsAbs(v.Socket) || strings.HasPrefix(v.Socket, "/")) || !(filepath.IsAbs(v.Tool) || strings.HasPrefix(v.Tool, "/")) || v.User == "" || v.SnapshotTimeout < 1 || v.SnapshotTimeout > 604800 || v.MaxMB < 1 || v.MaxMB > 1<<24 || v.TxMB < 1 || v.TxMB > 512 {
 		return errors.New("invalid sync settings: require absolute socket and tool, user, timeout and size limits")
+	}
+	if v.QueueMB == 0 {
+		v.QueueMB = 2048
+	}
+	if v.Window == 0 {
+		v.Window = 64
+	}
+	if v.WindowMB == 0 {
+		v.WindowMB = 8
+	}
+	if v.IOTimeout == 0 {
+		v.IOTimeout = 300
+	}
+	if v.QueueMB < 2*v.TxMB || v.QueueMB > 1<<24 || v.Window < 1 || v.Window > 4096 || v.WindowMB < 1 || v.WindowMB > 128 || v.IOTimeout < 1 || v.IOTimeout > 86400 {
+		return errors.New("invalid sync queue, window or I/O timeout")
 	}
 	if role == "sender" && (v.ServerID == 0 || v.Retry < 1 || v.Retry > 3600 || v.Include == nil) {
 		return errors.New("sender requires server_id, retry_seconds and include ({} for all business schemas)")
@@ -90,7 +110,8 @@ func (v *syncConfig) validate(role string) error {
 	return nil
 }
 func (v *syncConfig) connect() (*client.Conn, error) {
-	return client.Connect(v.Socket, v.User, v.Password, "")
+	t := time.Duration(v.IOTimeout) * time.Second
+	return client.ConnectWithContext(context.Background(), v.Socket, v.User, v.Password, "", t, func(c *client.Conn) error { c.ReadTimeout = t; c.WriteTimeout = t; return nil })
 }
 func query(c *client.Conn, sql string, args ...any) ([][]string, error) {
 	r, err := c.Execute(sql, args...)
@@ -227,16 +248,25 @@ type archive struct {
 	Size int64
 }
 type dumpWriter struct {
-	zip   *gzip.Writer
-	tail  []byte
-	file  *os.File
-	limit int64
+	zip     *gzip.Writer
+	tail    []byte
+	file    *os.File
+	limit   int64
+	reserve int64
+	checked int64
 }
 
 func (w *dumpWriter) Write(p []byte) (int, error) {
 	if off, err := w.file.Seek(0, io.SeekCurrent); err != nil || off > w.limit {
 		return 0, errors.New("snapshot size limit exceeded")
 	}
+	if w.reserve > 0 && w.checked <= 0 {
+		if err := space(w.file.Name(), w.reserve); err != nil {
+			return 0, err
+		}
+		w.checked = 4 << 20
+	}
+	w.checked -= int64(len(p))
 	w.tail = append(w.tail, p...)
 	if len(w.tail) > 2<<20 {
 		w.tail = append(w.tail[:0], w.tail[len(w.tail)-(1<<20):]...)
@@ -255,6 +285,8 @@ func digest(f *os.File) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), err
 }
 func (s settings) snapshot(key string) (archive, error) {
+	exports.Lock()
+	defer exports.Unlock()
 	var a archive
 	path := filepath.Join(s.NodeDir, "snapshot.sql.gz")
 	if data, err := os.ReadFile(path + ".json"); err == nil {
@@ -267,7 +299,7 @@ func (s settings) snapshot(key string) (archive, error) {
 			if e != nil {
 				return a, e
 			}
-			if h == a.Hash {
+			if h == a.Hash && s.canResume(a.GTID) {
 				return a, nil
 			}
 		}
@@ -289,7 +321,7 @@ func (s settings) snapshot(key string) (archive, error) {
 	defer f.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(s.Sync.SnapshotTimeout)*time.Second)
 	defer cancel()
-	w := &dumpWriter{zip: gzip.NewWriter(f), file: f, limit: s.Sync.MaxMB << 20}
+	w := &dumpWriter{zip: gzip.NewWriter(f), file: f, reserve: s.Reserve, limit: s.Sync.MaxMB << 20}
 	if err = s.tool(ctx, nil, w, args...); err != nil {
 		return a, fmt.Errorf("mariadb-dump: %w", err)
 	}
