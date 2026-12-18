@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
@@ -15,7 +14,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 )
 
@@ -53,43 +51,6 @@ func initNode(role, dir string) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, "node.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644)
-}
-
-func config(dir, peer string, server bool) (*tls.Config, error) {
-	pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "node.crt"), filepath.Join(dir, "node.key"))
-	if err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(peer)
-	if err != nil {
-		return nil, err
-	}
-	block, rest := pem.Decode(data)
-	if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
-		return nil, errors.New("expected one peer certificate")
-	}
-	trusted, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	pool := x509.NewCertPool()
-	pool.AddCert(trusted)
-	var cfg *tls.Config
-	cfg = &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}, Certificates: []tls.Certificate{pair},
-		VerifyConnection: func(s tls.ConnectionState) error {
-			if !slices.Contains(cfg.NextProtos, s.NegotiatedProtocol) || len(s.PeerCertificates) == 0 || !trusted.Equal(s.PeerCertificates[0]) {
-				return errors.New("unexpected peer or protocol")
-			}
-			return nil
-		}}
-	if server {
-		cfg.ClientAuth = tls.RequireAndVerifyClientCert
-		cfg.ClientCAs = pool
-	} else {
-		cfg.RootCAs = pool
-		cfg.ServerName = "receiver.locsync"
-	}
-	return cfg, nil
 }
 
 // Probe frames are one opcode followed by a 32-byte challenge.
@@ -144,12 +105,15 @@ func run(args []string) error {
 		return initNode(s.Role, s.NodeDir)
 	}
 	server := s.Role == "receiver"
-	cfg, err := config(s.NodeDir, s.PeerCert, server)
+	cfg, rotation, err := nodeTLS(s.NodeDir, s.PeerCert, server, s.TLS)
 	if err != nil {
 		return err
 	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go rotation.maintain(stop)
 	if s.Sync != nil {
-		return s.replicate(cfg)
+		return s.replicate(cfg, rotation.identity.Raw)
 	}
 	if !server {
 		c, err := (&net.Dialer{Timeout: s.timeout(), LocalAddr: &net.TCPAddr{Port: int(s.SourcePort)}}).Dial("tcp", s.address())

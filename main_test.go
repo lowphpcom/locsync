@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+func config(dir, peer string, server bool) (*tls.Config, error) {
+	cfg, _, err := nodeTLS(dir, peer, server, defaultPolicy())
+	return cfg, err
+}
+
 func TestSettings(t *testing.T) {
 	for _, name := range []string{"sender/config.json", "receiver/config.json"} {
 		s, err := readSettings(name)

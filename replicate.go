@@ -76,7 +76,7 @@ func (w wire) expect(kind string) (message, error) {
 	return m, err
 }
 
-func (s settings) replicate(cfg *tls.Config) error {
+func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 	cfg.NextProtos = []string{"locsync/db/1"}
 	// Reuse the pinned peer check with the database protocol negotiated.
 	if s.Files != nil {
@@ -92,7 +92,7 @@ func (s settings) replicate(cfg *tls.Config) error {
 	}
 	if s.Role == "sender" {
 		for {
-			err := s.push(cfg)
+			err := s.push(cfg, identityDER)
 			log.Printf("sync stopped: %v; retry in %ds", err, s.Sync.Retry)
 			time.Sleep(time.Duration(s.Sync.Retry) * time.Second)
 		}
@@ -147,7 +147,14 @@ func (s settings) replicate(cfg *tls.Config) error {
 	}
 }
 
-func (s settings) push(cfg *tls.Config) error {
+// Preserve the original pairing certificate in the existing stream ID. TLS
+// session certificates change independently of GTIDs and cached snapshots.
+func streamKey(identityDER []byte, v *syncConfig) string {
+	identity, _ := json.Marshal([]any{identityDER, v.Socket, v.Include})
+	return fmt.Sprintf("%x", sha256.Sum256(identity))
+}
+
+func (s settings) push(cfg *tls.Config, identityDER []byte) error {
 	d := net.Dialer{Timeout: s.timeout(), LocalAddr: &net.TCPAddr{Port: int(s.SourcePort)}}
 	raw, err := d.Dial("tcp", s.address())
 	if err != nil {
@@ -163,8 +170,7 @@ func (s settings) push(cfg *tls.Config) error {
 	}
 	v := s.Sync
 	w := wire{c, time.Duration(v.SnapshotTimeout) * time.Second}
-	identity, _ := json.Marshal([]any{cfg.Certificates[0].Certificate[0], v.Socket, v.Include})
-	key := fmt.Sprintf("%x", sha256.Sum256(identity))
+	key := streamKey(identityDER, v)
 	if err = w.send(message{Kind: "hello", Key: key, Include: v.Include}); err != nil {
 		return err
 	}

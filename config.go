@@ -24,22 +24,23 @@ type fileConfig struct {
 const fileProtocol = "locsync/files/2"
 
 type settings struct {
-	Files          *fileConfig `json:"files"`
-	Sync           *syncConfig `json:"sync"`
-	Role           string      `json:"role"`
-	NodeDir        string      `json:"node_dir"`
-	PeerCert       string      `json:"peer_cert"`
-	TargetHost     string      `json:"target_host"`
-	TargetPort     uint16      `json:"target_port"`
-	SourcePort     uint16      `json:"source_port"`
-	ListenHost     string      `json:"listen_host"`
-	ListenPort     uint16      `json:"listen_port"`
-	MaxConnections int         `json:"max_connections"`
-	TimeoutSeconds int         `json:"timeout_seconds"`
+	TLS            certificatePolicy `json:"tls"`
+	Files          *fileConfig       `json:"files"`
+	Sync           *syncConfig       `json:"sync"`
+	Role           string            `json:"role"`
+	NodeDir        string            `json:"node_dir"`
+	PeerCert       string            `json:"peer_cert"`
+	TargetHost     string            `json:"target_host"`
+	TargetPort     uint16            `json:"target_port"`
+	SourcePort     uint16            `json:"source_port"`
+	ListenHost     string            `json:"listen_host"`
+	ListenPort     uint16            `json:"listen_port"`
+	MaxConnections int               `json:"max_connections"`
+	TimeoutSeconds int               `json:"timeout_seconds"`
 }
 
 func readSettings(path string) (settings, error) {
-	var s settings
+	s := settings{TLS: defaultPolicy()}
 	if !strings.EqualFold(filepath.Ext(path), ".json") {
 		return s, errors.New("expected .json configuration")
 	}
@@ -54,6 +55,9 @@ func readSettings(path string) (settings, error) {
 	}
 	if !json.Valid(bytes.TrimPrefix(b, []byte{0xef, 0xbb, 0xbf})) {
 		return s, errors.New("invalid JSON")
+	}
+	if err := s.TLS.validate(); err != nil {
+		return s, err
 	}
 	if s.NodeDir == "" || s.PeerCert == "" || s.TimeoutSeconds < 1 || s.TimeoutSeconds > 3600 {
 		return s, errors.New("require node_dir, peer_cert and timeout_seconds (1..3600)")

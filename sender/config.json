@@ -6,6 +6,10 @@
   "target_port": 19443,
   "source_port": 0,
   "timeout_seconds": 60,
+  "tls": {
+    "validity_days": 90,
+    "renew_before_days": 30
+  },
   "sync": {
     "socket": "/run/mariadb/mariadb.sock",
     "user": "root",

@@ -84,6 +84,31 @@ Exchange the public certificates over a trusted channel and verify their fingerp
 | Sender's `node/node.crt` | Receiver's `sender.crt` |
 | Receiver's `node/node.crt` | Sender's `receiver.crt` |
 
+#### Automatic TLS renewal
+
+**Upgrading an existing pair** — Replace the binary on both nodes. Keep `config.json`, the entire `node_dir` and the peer certificate. Skip `init`. Restart the receiver first, then the sender. Existing configurations without a top-level `tls` object use these defaults automatically.
+
+```json
+{
+  "tls": {
+    "validity_days": 90,
+    "renew_before_days": 30
+  }
+}
+```
+
+Each process generates a fresh Ed25519 TLS key and certificate in memory at startup. It checks hourly and before presenting a certificate. With the defaults, rotation starts when 30 days or less remain on a 90-day certificate. New handshakes use the new key pair. Existing connections stay open. Choose a validity of 2–365 days and a renewal window of at least one day and shorter than the validity period. Keep both clocks synchronized.
+
+The original `node.crt` and exchanged certificates pin the long-term identity keys. Their printed dates do not determine when the current TLS certificates expire. LocSync verifies each presented certificate's validity, role and signature against the pinned key. An expired TLS certificate cannot authenticate.
+
+On each systemd host, check the latest issuance and renewal messages. The `expires` timestamp is in UTC. If renewal fails, LocSync retries and can continue using the previous certificate only while it remains valid.
+
+```sh
+journalctl -u locsync -o cat --no-pager | grep -E 'TLS (sender|receiver) certificate issued|TLS renewal failed' | tail -n 5
+```
+
+Renewal preserves the stream ID and GTID position. It does not replace the identity key in `node.key` or revoke a compromised identity. If that key leaks, stop the affected connection, replace the pairing via a trusted channel and plan for a new stream if the sender identity changes.
+
 ### 4. Start and verify
 
 Start the receiver first, then the sender. Run the same command on both hosts.
@@ -121,7 +146,7 @@ To limit replication, edit `sync.include` before the first run. An empty array s
 - The receiver replays row events and updates `_locsync.progress` in the same transaction. Write application changes only on the sender. Retain the source binlog throughout the dump, transfer, import and any outage.
 - **DDL is not automatically replayed.** DDL, unsupported events and incompatible positions can pause replication, including events outside a table filter. Inspect receiver logs for conflicts and size `max_allowed_packet` for Base64 expansion.
 - If an import fails after SQL execution starts, an empty GTID blocks a blind retry. Inspect the partial import and prepare a fresh empty target. Do not clear the progress table to bypass this check.
-- The stream identity includes the sender certificate, socket path and database selection. Plan reinitialization before changing them. Certificates expire after one year. Protect the node directory, which also holds temporary snapshots and state.
+- The stream identity includes the original sender pairing certificate, socket path and database selection. Plan reinitialization before changing them. Protect the node directory, which also holds temporary snapshots and state.
 
 ## Directory sync
 
