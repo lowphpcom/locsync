@@ -2,6 +2,10 @@
 
 English · [简体中文](README.zh-CN.md) · [MIT License](LICENSE)
 
+LocSync is a companion sync tool for the **WNMP ecosystem**. We recommend using LocSync with WNMP to replicate MariaDB databases and website files across servers.
+
+[WNMP website](https://wnmp.org) · [WNMP on GitHub](https://github.com/lowphpcom/wnmp)
+
 LocSync copies MariaDB databases and a Linux directory from one sender to one receiver. Both nodes use the same Go binary. The sender opens the connections and pushes an initial snapshot followed by incremental changes. The receiver returns progress, file requests and acknowledgements. Changes made on the receiver never flow back.
 
 ```text

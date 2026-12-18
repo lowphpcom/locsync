@@ -2,6 +2,10 @@
 
 [English](README.md) · 简体中文 · [MIT 许可证](LICENSE)
 
+LocSync 是 **WNMP 生态的配套同步工具**。推荐与 WNMP 搭配使用，在服务器之间同步 MariaDB 数据库和网站文件。
+
+[WNMP 官网（wnmp.org）](https://wnmp.org) · [WNMP GitHub 仓库](https://github.com/lowphpcom/wnmp)
+
 LocSync 用一个 Go 程序在两台机器之间单向同步 MariaDB 数据库和 Linux 目录。主控端主动连接被控端，首次推送全量快照，之后持续推送增量变化。被控端只返回同步进度、文件请求和确认信息，在被控端修改的数据不会回传。
 
 ```text
