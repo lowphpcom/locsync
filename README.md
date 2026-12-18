@@ -102,7 +102,9 @@ SELECT gtid FROM _locsync.progress WHERE id = 1;
 
 ## Database scope and recovery
 
-Set `sync.include` on the sender before the first run. The default `{}` selects every application database. An empty array selects an entire named database. This example copies two tables from `shop` and all of `catalog`.
+The [default sender configuration](sender/config.json) sets `sync.include` to `{}`. LocSync takes a full snapshot of all application databases on the first run and then streams incremental changes. No additional configuration file is needed.
+
+To limit replication, edit `sync.include` before the first run. An empty array selects an entire named database. This example copies two tables from `shop` and all of `catalog`.
 
 ```json
 {
@@ -162,16 +164,6 @@ journalctl -u locsync -f
 ```
 
 Keep `max_connections` at least 2 for both streams. If using fixed ports, give `files.source_port` a different value from the database source port. Align `max_snapshot_mb`, `max_transaction_mb` and `snapshot_timeout_seconds` with the workload on both hosts. Upgrade both nodes together.
-
-## Local diagnostics
-
-The optional [capture configuration](source.wsl.json) reads one database into a local bbolt journal. Adapt its database, socket and server ID first. Stop `capture` with Ctrl+C before using `status` or `catchup`. The journal is independent of `run`. Do not reuse a live replication client ID.
-
-```sh
-./locsync capture source.wsl.json
-./locsync status source.wsl.json
-./locsync catchup source.wsl.json
-```
 
 ## License
 

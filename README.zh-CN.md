@@ -102,7 +102,9 @@ SELECT gtid FROM _locsync.progress WHERE id = 1;
 
 ## 数据库范围与恢复
 
-首次启动前，在主控端配置 `sync.include`。默认值 `{}` 表示全部业务库。某个库对应空数组时，表示同步整库。下例只同步 `shop` 的两张表，同时同步整个 `catalog` 库。
+[主控端默认配置](sender/config.json)中的 `sync.include` 为 `{}`。首次启动时，LocSync 全量同步所有业务数据库，随后持续同步增量变化。无需额外的配置文件。
+
+如需限定同步范围，请在首次启动前修改 `sync.include`。某个库对应空数组时，表示同步整库。下例只同步 `shop` 的两张表，同时同步整个 `catalog` 库。
 
 ```json
 {
@@ -162,16 +164,6 @@ journalctl -u locsync -f
 ```
 
 同时启用两条连接时，`max_connections` 至少为 2。使用固定端口时，为 `files.source_port` 分配与数据库连接不同的源端口。根据实际负载在两端配置 `max_snapshot_mb`、`max_transaction_mb` 和 `snapshot_timeout_seconds`。升级时请同时更新两端程序。
-
-## 本地诊断
-
-可选的[本地采集配置](source.wsl.json)将指定库的增量事件写入本地 bbolt 日志。请先调整数据库名、套接字和服务器 ID。按 Ctrl+C 停止 `capture` 后，再使用 `status` 或 `catchup`。这个日志与双端 `run` 模式相互独立，不要与正在运行的复制客户端共用 ID。
-
-```sh
-./locsync capture source.wsl.json
-./locsync status source.wsl.json
-./locsync catchup source.wsl.json
-```
 
 ## 许可证
 
