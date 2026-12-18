@@ -56,7 +56,9 @@ install -m 0600 "$role/config.json" /opt/locsync/config.json
 cd /opt/locsync
 ```
 
-Edit the installed `config.json`. All runtime settings come from JSON. Paths for `node_dir` and `peer_cert` are relative to the configuration file. Keep credentials outside the repository. The templates illustrate local root socket authentication with an empty password.
+Edit the installed `config.json`. All runtime settings come from JSON. Paths for `node_dir` and `peer_cert` are relative to the configuration file.
+
+The default configuration is designed for WNMP and connects to MariaDB through a local Unix socket. If MariaDB uses socket authentication for the configured account and accepts the system user running LocSync, you can omit the database password in LocSync.
 
 | Setting | What to set |
 | --- | --- |

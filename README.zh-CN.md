@@ -56,7 +56,9 @@ install -m 0600 "$role/config.json" /opt/locsync/config.json
 cd /opt/locsync
 ```
 
-编辑安装目录内的 `config.json`。所有运行参数都从 JSON 读取，`node_dir` 和 `peer_cert` 的相对路径以配置文件所在目录为准。模板采用本机 root 套接字认证，密码留空。请将实际凭据保存在仓库之外。
+编辑安装目录内的 `config.json`。所有运行参数都从 JSON 读取，`node_dir` 和 `peer_cert` 的相对路径以配置文件所在目录为准。
+
+默认配置适配 WNMP 环境，通过本机 Unix 套接字连接 MariaDB。若 MariaDB 已为该账号启用套接字认证，且运行 LocSync 的系统用户有权登录，则无需在 LocSync 中配置数据库密码。
 
 | 配置位置 | 设置方法 |
 | --- | --- |
