@@ -1,0 +1,24 @@
+{
+  "role": "receiver",
+  "node_dir": "node",
+  "peer_cert": "sender.crt",
+  "listen_host": "127.0.0.1",
+  "listen_port": 19443,
+  "max_connections": 32,
+  "timeout_seconds": 60,
+  "sync": {
+    "socket": "/run/mariadb/mariadb.sock",
+    "user": "root",
+    "password": "",
+    "tool": "/usr/local/mariadb/bin/mariadb",
+    "snapshot_timeout_seconds": 7200,
+    "max_snapshot_mb": 51200,
+    "max_transaction_mb": 64
+  },
+  "files": {
+    "root": "/home/wwwroot",
+    "debounce_ms": 700,
+    "rescan_seconds": 1800,
+    "delete_managed": false
+  }
+}

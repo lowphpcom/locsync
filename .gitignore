@@ -1,0 +1,26 @@
+# Runtime configuration, keys and node state
+/config.json
+/node/
+/sender/*
+/receiver/*
+!/sender/config.json
+!/receiver/config.json
+*.key
+*.crt
+*.pem
+*.cnf
+*.db
+*.sql
+*.sql.gz*
+*.part
+*.log
+.env
+.env.*
+.locsync-partial/
+
+# Local builds
+/locsync.exe
+/locsync
+*.test
+*.test.exe
+coverage.out
