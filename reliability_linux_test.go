@@ -127,11 +127,12 @@ func TestBackupWithoutWebRoot(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	for _, stamp := range []time.Time{now, now.Add(-time.Hour), now.Add(-2 * time.Hour)} {
-		if err = os.WriteFile(filepath.Join(dir, "locsync-full-"+stamp.Format(backupLayout)+".sql.gz"), []byte("abc"), 0600); err != nil {
+		if err = os.WriteFile(filepath.Join(dir, "locsync-full-"+stamp.Format(backupLayout)+".sql.gz"), make([]byte, 1<<20), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err = trimArchives(dir, 1, now); err != nil {
+	s.Backup = &backupConfig{Keep: 1, MaxMB: 1}
+	if err = s.trimArchives(dir, now, false); err != nil {
 		t.Fatal(err)
 	}
 	entries, _ := os.ReadDir(dir)

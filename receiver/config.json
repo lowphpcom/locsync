@@ -5,9 +5,13 @@
   "min_free_mb": 256,
   "backup": {
     "enabled": false,
-    "interval_hours": 24,
-    "keep_days": 7,
-    "max_total_mb": 0
+    "interval_hours": 6,
+    "keep_days": 3,
+    "max_total_mb": 0,
+    "push_remote": false,
+    "remote_keep_days": 7,
+    "remote_max_total_mb": 0,
+    "source_port": 0
   },
   "node_dir": "node",
   "peer_cert": "sender.crt",

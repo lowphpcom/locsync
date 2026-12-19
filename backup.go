@@ -14,17 +14,28 @@ import (
 )
 
 type backupConfig struct {
-	MaxMB    int64  `json:"max_total_mb,omitempty"`
-	Enabled  bool   `json:"enabled"`
-	Interval int    `json:"interval_hours,omitempty"`
-	Daily    string `json:"daily_at,omitempty"`
-	Keep     int    `json:"keep_days"`
+	PushRemote  bool   `json:"push_remote,omitempty"`
+	RemoteKeep  int    `json:"remote_keep_days,omitempty"`
+	RemoteMaxMB int64  `json:"remote_max_total_mb,omitempty"`
+	SourcePort  uint16 `json:"source_port,omitempty"`
+	MaxMB       int64  `json:"max_total_mb,omitempty"`
+	Enabled     bool   `json:"enabled"`
+	Interval    int    `json:"interval_hours,omitempty"`
+	Daily       string `json:"daily_at,omitempty"`
+	Keep        int    `json:"keep_days"`
 }
 
 const dailyLayout = "15:04Z07:00"
 const backupLayout = "20060102T150405.000000000Z"
 
+func (s settings) remoteBackups() bool {
+	return s.Backup != nil && s.Backup.Enabled && s.Backup.PushRemote
+}
+
 func (b backupConfig) validate() error {
+	if b.PushRemote && (!b.Enabled || b.RemoteKeep < 1 || b.RemoteKeep > 36500 || b.RemoteMaxMB < 0 || b.RemoteMaxMB > 1<<30) {
+		return errors.New("backup.push_remote requires enabled, remote_keep_days (1..36500) and valid remote_max_total_mb")
+	}
 	if !b.Enabled {
 		return nil
 	}
@@ -68,13 +79,21 @@ func (b backupConfig) next(now, last time.Time) time.Time {
 }
 
 func (s settings) backupDir() (string, error) {
-	dir := filepath.Join(s.NodeDir, "backups")
+	return s.archiveDir("backups")
+}
+
+func (s settings) archiveDir(name string) (string, error) {
+	dir := filepath.Join(s.NodeDir, name)
 	if s.Files != nil {
 		if err := s.isolate(""); err != nil {
 			return "", err
 		}
 	}
-	if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+	if err := os.Mkdir(dir, 0700); err == nil {
+		if err := syncDir(s.NodeDir); err != nil {
+			return "", err
+		}
+	} else if !os.IsExist(err) {
 		return "", err
 	}
 	info, err := os.Lstat(dir)
@@ -87,30 +106,50 @@ func (s settings) backupDir() (string, error) {
 	return dir, nil
 }
 
-// Only files published under our exact timestamp format count as completed backups.
-func backupHistory(dir string, cutoff time.Time) (time.Time, error) {
+const archiveLayout = "locsync-full-" + backupLayout + ".sql.gz"
+
+func archiveTime(name string) (time.Time, bool) {
+	stamp, err := time.Parse(archiveLayout, name)
+	return stamp, err == nil && stamp.Format(archiveLayout) == name
+}
+
+type backupFile struct {
+	os.FileInfo
+	stamp time.Time
+}
+
+// os.ReadDir sorts the canonical UTC names oldest first.
+func listBackups(dir string) ([]backupFile, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		return nil, err
+	}
+	var files []backupFile
+	for _, entry := range entries {
+		stamp, ok := archiveTime(entry.Name())
+		if !ok || !entry.Type().IsRegular() {
+			continue
+		}
+		info, err := entry.Info()
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode().IsRegular() {
+			files = append(files, backupFile{info, stamp})
+		}
+	}
+	return files, nil
+}
+
+func latestBackup(dir string) (time.Time, error) {
+	files, err := listBackups(dir)
+	if err != nil || len(files) == 0 {
 		return time.Time{}, err
 	}
-	var last time.Time
-	for _, entry := range entries {
-		if !entry.Type().IsRegular() {
-			continue
-		}
-		stamp, err := time.Parse("locsync-full-"+backupLayout+".sql.gz", entry.Name())
-		if err != nil || "locsync-full-"+stamp.Format(backupLayout)+".sql.gz" != entry.Name() {
-			continue
-		}
-		if stamp.Before(cutoff) {
-			if err = os.Remove(filepath.Join(dir, entry.Name())); err != nil {
-				return last, err
-			}
-		} else if stamp.After(last) {
-			last = stamp
-		}
-	}
-	return last, nil
+	return files[len(files)-1].stamp, nil
 }
 
 func (s settings) fullBackup(dir string) (time.Time, error) {
@@ -165,7 +204,7 @@ func (s settings) fullBackup(dir string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	stamp := time.Now().UTC()
-	path := filepath.Join(dir, "locsync-full-"+stamp.Format(backupLayout)+".sql.gz")
+	path := filepath.Join(dir, stamp.Format(archiveLayout))
 	if err = os.Rename(f.Name(), path); err != nil {
 		return time.Time{}, err
 	}
@@ -181,7 +220,7 @@ func (s settings) backupCycle() (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	last, err := backupHistory(dir, time.Time{})
+	last, err := latestBackup(dir)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -194,14 +233,12 @@ func (s settings) backupCycle() (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	if _, err = backupHistory(dir, done.Add(-time.Duration(s.Backup.Keep)*24*time.Hour)); err != nil {
-		log.Printf("backup cleanup: %v", err)
-	}
 	s.state.update(func(h *health) { h.LastBackup = done.Format(time.RFC3339) })
-	if s.Backup.MaxMB > 0 {
-		if err := trimArchives(dir, s.Backup.MaxMB<<20, done); err != nil {
-			return time.Time{}, err
-		}
+	// Cleanup stays independent of the link, even during a long outage.
+	err = s.trimArchives(dir, done, false)
+	signalQueue(s.backupWake)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("local backup retention: %w", err)
 	}
 	return s.Backup.next(done, done), nil
 }
@@ -224,25 +261,37 @@ func (s settings) scheduleBackups(stop <-chan struct{}) {
 		}
 	}
 }
-func trimArchives(dir string, limit int64, done time.Time) error {
-	entries, err := os.ReadDir(dir)
+
+func (s settings) trimArchives(dir string, now time.Time, remote bool) error {
+	files, err := listBackups(dir)
 	if err != nil {
 		return err
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() > entries[j].Name() })
+	keep, limit := s.Backup.Keep, s.Backup.MaxMB<<20
+	if remote {
+		// Age incoming files by local publication time, never a peer's clock.
+		keep, limit = s.Backup.RemoteKeep, s.Backup.RemoteMaxMB<<20
+		sort.SliceStable(files, func(i, j int) bool {
+			return files[i].ModTime().Before(files[j].ModTime())
+		})
+	}
+	cutoff := now.Add(-time.Duration(keep) * 24 * time.Hour)
 	var used int64
-	for _, e := range entries {
-		stamp, err := time.Parse("locsync-full-"+backupLayout+".sql.gz", e.Name())
-		if err != nil || !e.Type().IsRegular() || stamp.After(done) || e.Name() != "locsync-full-"+stamp.Format(backupLayout)+".sql.gz" {
+	for i := len(files) - 1; i >= 0; i-- {
+		f := files[i]
+		stamp := f.stamp
+		if remote {
+			stamp = f.ModTime()
+		}
+		used += f.Size()
+		if i == len(files)-1 || (!stamp.Before(cutoff) && (limit == 0 || used <= limit)) {
 			continue
 		}
-		info, err := e.Info()
-		if err != nil {
+		if err := os.Remove(filepath.Join(dir, f.Name())); err != nil {
 			return err
 		}
-		used += info.Size()
-		if used > limit && !stamp.Equal(done) {
-			if err = os.Remove(filepath.Join(dir, e.Name())); err != nil {
+		if !remote && s.out != nil {
+			if err := s.forgetBackup(f); err != nil {
 				return err
 			}
 		}

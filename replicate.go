@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -85,23 +86,54 @@ func (w wire) expect(kind string) (message, error) {
 	return m, err
 }
 
-func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
-	cfg.NextProtos = []string{s.channel("locsync/db/2")}
-	// Reuse the pinned peer check with the database protocol negotiated.
-	if s.Files != nil {
-		if s.Role == "sender" {
-			fc := cfg.Clone()
-			// The verification callback uses the original pinned configuration.
-			cfg.NextProtos = append(cfg.NextProtos, s.channel(fileProtocol))
-			fc.NextProtos = []string{s.channel(fileProtocol)}
-			s.fileTLS = fc
+func copyStream(dst io.Writer, src io.Reader, c *tls.Conn, n int64, wait time.Duration, sending bool) error {
+	for n > 0 {
+		if sending {
+			c.SetWriteDeadline(time.Now().Add(wait))
 		} else {
-			cfg.NextProtos = append(cfg.NextProtos, s.channel(fileProtocol))
+			c.SetReadDeadline(time.Now().Add(wait))
 		}
+		size := min(n, int64(1<<20))
+		if _, err := io.CopyN(dst, src, size); err != nil {
+			return err
+		}
+		n -= size
 	}
+	return nil
+}
+
+// VerifyConnection checks the original configuration. Register every enabled
+// channel before cloning and constrain each outgoing connection to just one.
+func (s settings) configureChannels(cfg *tls.Config) {
+	cfg.NextProtos = []string{s.channel("locsync/db/2")}
+	if s.Files != nil {
+		cfg.NextProtos = append(cfg.NextProtos, s.channel(fileProtocol))
+	}
+	if s.remoteBackups() {
+		cfg.NextProtos = append(cfg.NextProtos, s.channel(backupProtocol))
+	}
+}
+
+func (s settings) onlyChannel(cfg *tls.Config, name string) *tls.Config {
+	c := cfg.Clone()
+	c.NextProtos = []string{s.channel(name)}
+	return c
+}
+
+func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
+	s.configureChannels(cfg)
 	if s.Role == "sender" {
+		start := sync.OnceFunc(func() {
+			if s.Files != nil {
+				go s.watchFiles(s.onlyChannel(cfg, fileProtocol))
+			}
+			if s.remoteBackups() {
+				go s.pushBackups(s.onlyChannel(cfg, backupProtocol))
+			}
+		})
+		dbTLS := s.onlyChannel(cfg, "locsync/db/2")
 		for {
-			err := s.push(cfg, identityDER)
+			err := s.push(dbTLS, identityDER, start)
 			s.state.update(func(h *health) { h.Database = fmt.Sprint(err) })
 
 			delay := time.Duration(s.Sync.Retry) * time.Second
@@ -123,6 +155,7 @@ func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 	s.state.flush()
 	active := make(chan struct{}, 1)
 	filesActive := make(chan struct{}, 1)
+	backupActive := make(chan struct{}, 1)
 	fileState := new(fileReceiver)
 	var accepted atomic.Bool
 	slots := make(chan struct{}, s.MaxConnections)
@@ -139,6 +172,23 @@ func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 			c.SetDeadline(time.Now().Add(s.timeout()))
 			if err := c.Handshake(); err != nil {
 				log.Print(err)
+				return
+			}
+			if c.ConnectionState().NegotiatedProtocol == s.channel(backupProtocol) {
+				if !accepted.Load() || !s.remoteBackups() {
+					return
+				}
+				select {
+				case backupActive <- struct{}{}:
+					defer func() { <-backupActive }()
+				default:
+					return
+				}
+				w := wire{c, s.timeout()}
+				if err := s.receiveBackup(w); err != nil {
+					s.state.remoteFailure(err)
+					_ = w.send(message{Kind: "error", Problem: err.Error()})
+				}
 				return
 			}
 			if c.ConnectionState().NegotiatedProtocol == s.channel(fileProtocol) {
@@ -217,15 +267,13 @@ func streamKey(identityDER []byte, v *syncConfig) string {
 	return fmt.Sprintf("%x", sha256.Sum256(identity))
 }
 
-func (s settings) push(cfg *tls.Config, identityDER []byte) error {
+func (s settings) push(cfg *tls.Config, identityDER []byte, start func()) error {
 	d := net.Dialer{Timeout: s.timeout(), LocalAddr: &net.TCPAddr{Port: int(s.SourcePort)}}
 	raw, err := d.Dial("tcp", s.address())
 	if err != nil {
 		return err
 	}
-	onlyDB := cfg.Clone()
-	onlyDB.NextProtos = []string{s.channel("locsync/db/2")}
-	c := tls.Client(raw, onlyDB)
+	c := tls.Client(raw, cfg)
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(s.timeout()))
 	if err = c.Handshake(); err != nil {
@@ -321,9 +369,7 @@ func (s settings) push(cfg *tls.Config, identityDER []byte) error {
 	if ready.Position != state.Position {
 		return errors.New("unexpected receiver GTID")
 	}
-	if s.fileTLS != nil {
-		s.fileOnce.Do(func() { go s.watchFiles(s.fileTLS) })
-	}
+	start()
 	s.state.update(func(h *health) {
 		if h.Pending == 0 {
 			h.Blocked = ""

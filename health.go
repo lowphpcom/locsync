@@ -122,6 +122,9 @@ type health struct {
 	Managed                                       int
 	FileCommit                                    int64
 	Backup, LastBackup                            string
+	RemoteBackup, LastRemoteBackup                string
+	LastUnconfirmedRemoval                        string
+	PendingBackups                                int
 }
 type monitor struct {
 	sync.Mutex
@@ -132,20 +135,25 @@ type monitor struct {
 
 func newMonitor(s settings) *monitor {
 	m := &monitor{path: filepath.Join(s.NodeDir, "status.json"), stop: make(chan struct{})}
-	m.h = health{Endpoint: s.address(), Role: s.Role, Generation: s.Generation, PID: os.Getpid(), Database: "starting", Files: "disabled", Backup: "disabled"}
+	m.h = health{Endpoint: s.address(), Role: s.Role, Generation: s.Generation, PID: os.Getpid(), Database: "starting", Files: "disabled", Backup: "disabled", RemoteBackup: "disabled"}
 	var prior health
 	if readJSON(m.path, &prior) == nil && prior.Role == s.Role && prior.Generation == s.Generation {
 		m.h.Heartbeat = prior.Heartbeat
 		m.h.AppliedGTID = prior.AppliedGTID
 		m.h.FileCommit = prior.FileCommit
 		m.h.Managed = prior.Managed
+		m.h.LastRemoteBackup = prior.LastRemoteBackup
+		m.h.LastUnconfirmedRemoval = prior.LastUnconfirmedRemoval
+	}
+	if s.remoteBackups() {
+		m.h.RemoteBackup = "waiting"
 	}
 	if s.Files != nil {
 		m.h.Files = "waiting"
 	}
 	if s.Role == "sender" && s.Backup != nil && s.Backup.Enabled {
 		m.h.Backup = "waiting"
-		if last, e := backupHistory(filepath.Join(s.NodeDir, "backups"), time.Time{}); e == nil && !last.IsZero() {
+		if last, e := latestBackup(filepath.Join(s.NodeDir, "backups")); e == nil && !last.IsZero() {
 			m.h.LastBackup = last.Format(time.RFC3339)
 		}
 	}
@@ -225,7 +233,7 @@ func (s settings) inspect(action string) error {
 	h.ObservedCaughtUp = live && !h.LocalDrift && h.Database == "connected" && h.Blocked == "" && h.Pending == 0 && h.CaptureError == "" && equalPosition(h.AppliedGTID, h.SourceGTID) && time.Now().Unix()-h.Heartbeat <= int64(3*s.TimeoutSeconds)
 	data, _ := json.MarshalIndent(h, "", "  ")
 	fmt.Println(string(data))
-	if h.LocalDrift || !live || !h.Initialized || h.Blocked != "" || h.Database != "connected" || time.Now().Unix()-h.Heartbeat > int64(3*s.TimeoutSeconds) || h.CaptureError != "" || strings.HasPrefix(h.Backup, "failed") || s.Files != nil && h.Files != "committed" {
+	if h.LocalDrift || !live || !h.Initialized || h.Blocked != "" || h.Database != "connected" || time.Now().Unix()-h.Heartbeat > int64(3*s.TimeoutSeconds) || h.CaptureError != "" || strings.HasPrefix(h.Backup, "failed") || strings.HasPrefix(h.RemoteBackup, "failed") || s.Files != nil && h.Files != "committed" {
 		return errors.New("not healthy")
 	}
 	return nil

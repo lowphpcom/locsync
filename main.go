@@ -18,7 +18,7 @@ import (
 )
 
 const protocol = "locsync/1"
-const version = "v0.2.0"
+const version = "v0.3.0"
 
 func initNode(role, dir string) error {
 	usage := x509.ExtKeyUsageClientAuth
@@ -174,6 +174,10 @@ func run(args []string) error {
 			go s.captureLoop()
 		}
 		if s.Role == "sender" && s.Backup != nil && s.Backup.Enabled {
+			if s.remoteBackups() {
+				s.backupWake = make(chan struct{}, 1)
+				s.backupPeer = rotation.peerID
+			}
 			go s.scheduleBackups(stop)
 		}
 		s.state.update(func(h *health) { h.Initialized = true })

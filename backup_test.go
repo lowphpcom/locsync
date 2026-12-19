@@ -10,6 +10,51 @@ import (
 	"time"
 )
 
+func TestRemoteBackupSettings(t *testing.T) {
+	b := backupConfig{Enabled: true, Interval: 6, Keep: 3, PushRemote: true, RemoteKeep: 7}
+	if err := b.validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*backupConfig){
+		func(b *backupConfig) { b.Enabled = false },
+		func(b *backupConfig) { b.RemoteKeep = 0 },
+		func(b *backupConfig) { b.RemoteKeep = 36501 },
+		func(b *backupConfig) { b.RemoteMaxMB = -1 },
+	} {
+		bad := b
+		change(&bad)
+		if bad.validate() == nil {
+			t.Fatalf("accepted %+v", bad)
+		}
+	}
+	s, err := readSettings("sender/config.json")
+	if err != nil || s.remoteBackups() {
+		t.Fatal(err, s.Backup)
+	}
+	s.Backup = &b
+	s.SourcePort = 21001
+	s.Files.SourcePort = 21002
+	for _, port := range []uint16{21001, 21002, 21003, 0} {
+		b.SourcePort = port
+		if (s.validateRole() == nil) != (port == 0 || port == 21003) {
+			t.Fatal(port)
+		}
+	}
+	r, err := readSettings("receiver/config.json")
+	if err != nil || r.remoteBackups() {
+		t.Fatal(err, r.Backup)
+	}
+	r.Backup = &b
+	r.MaxConnections = 2
+	if r.validateRole() == nil {
+		t.Fatal("missing backup slot")
+	}
+	r.Files = nil
+	if err = r.validateRole(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBackupSchedule(t *testing.T) {
 	b := backupConfig{Enabled: true, Keep: 7, Interval: 6}
 	now := time.Date(2026, 1, 1, 18, 0, 0, 0, time.UTC)
@@ -91,7 +136,7 @@ echo 'SELECT 1;'`)
 	if _, err = os.Stat(other); err != nil {
 		t.Fatal("manual backup removed")
 	}
-	last, err := backupHistory(dir, time.Time{})
+	last, err := latestBackup(dir)
 	if err != nil || !next.Equal(last.Add(6*time.Hour)) {
 		t.Fatal("timestamp not persisted")
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -35,6 +36,7 @@ func (p certificatePolicy) validate() error {
 
 type certificateRotation struct {
 	identity *x509.Certificate
+	peerID   [sha256.Size]byte
 	signer   ed25519.PrivateKey
 	role     string
 	policy   certificatePolicy
@@ -109,7 +111,7 @@ func (r *certificateRotation) issue(now time.Time) (*tls.Certificate, error) {
 	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: parsed}, nil
 }
 
-// Publish immutable pairs under a lock shared by both TLS channels. A failed
+// Publish immutable pairs under a lock shared by all TLS channels. A failed
 // renewal may reuse the previous pair only while it is actually valid.
 func (r *certificateRotation) current(now time.Time) (*tls.Certificate, error) {
 	r.mu.Lock()
@@ -198,7 +200,7 @@ func directionTLS(dir, peer string, server bool, policy certificatePolicy, rever
 	if err != nil {
 		return nil, nil, err
 	}
-	rot := &certificateRotation{identity: local, signer: key, role: role, policy: policy}
+	rot := &certificateRotation{identity: local, peerID: sha256.Sum256(trusted.RawSubjectPublicKeyInfo), signer: key, role: role, policy: policy}
 	if _, err = rot.current(time.Now()); err != nil {
 		return nil, nil, err
 	}

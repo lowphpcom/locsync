@@ -1,6 +1,6 @@
 # LocSync
 
-**v0.2.0** 支持在 systemd 上用 `follow` 和 `takeover` 完成切换，每台机器各执行一条命令。[一次性配置与操作顺序](HANDOVER.zh-CN.md) · [更新记录](CHANGELOG.md)
+**v0.3.0** 支持[定时全库备份与异地推送](#定时全库备份与异地推送)。[接管与回切](HANDOVER.zh-CN.md) · [更新记录](CHANGELOG.md)
 
 [English](README.md) · 简体中文 · [MIT 许可证](LICENSE)
 
@@ -14,10 +14,11 @@ LocSync 用一个 Go 程序在两台机器之间单向同步 MariaDB 数据库�
 主控端                    TLS 1.3                    被控端
 MariaDB   ── 全量快照 + GTID 行事件 ───────────────▶ MariaDB
 文件目录  ── 目录清单 + 变化的文件 ─────────────────▶ 文件目录
+全库备份  ── 定时推送 .sql.gz（可选）──────────────▶ 备份目录
                   共用一个 TCP 端口，独立连接
 ```
 
-两条连接均使用 TLS 双向证书认证，独立运行。同步过程不需要 SSH 权限，也无需将 MariaDB 端口开放到公网。
+各连接均使用 TLS 双向证书认证，独立运行。同步过程不需要 SSH 权限，也无需将 MariaDB 端口开放到公网。
 
 > **部署前请确认**　首次全量初始化时，被控端应使用空 MariaDB 实例。请先核对两端的同步目录，被控端同路径的文件可能被覆盖。数据库和文件各自同步，无法保证恢复到同一时刻。请保留独立备份。
 
@@ -33,31 +34,43 @@ MariaDB   ── 全量快照 + GTID 行事件 ───────────
 
 建议在业务高峰对比启用前后的提交延迟、CPU、磁盘读写和网络带宽，同时观察主库位点、被控端已提交位点及最近一轮文件完成时间。若误删数据库记录，删除也会同步到副本。需要恢复历史版本时，请使用独立的定期备份。
 
-## 定时全库备份
+## 定时全库备份与异地推送
 
-在 `config.json` 顶层配置 `backup`，保存后重启 LocSync。默认关闭。启用后仅当前主控端执行，接管后按新主控端的本机配置运行。希望两边都能接管备份任务时，请在两端分别启用。
-
-**每隔 6 小时备份一次，保留 7 天**。首次没有历史备份时立即执行，之后从上次成功完成的时间起算。把 `6` 改成 `24` 即可每隔一天执行一次。
+**A 每 6 小时备份一次，本机保留 3 天，B 保留 7 天。** 将下面的 `backup` 对象合并到**两端**的 `config.json` 顶层。先重启 B，再重启 A。模板默认关闭备份和异地推送。仅需本机备份时，在主控端启用 `enabled`，保持 `push_remote` 为 `false`。
 
 ```json
 {
-  "backup": { "enabled": true, "interval_hours": 6, "keep_days": 7 }
+  "backup": {
+    "enabled": true,
+    "interval_hours": 6,
+    "keep_days": 3,
+    "push_remote": true,
+    "remote_keep_days": 7
+  }
 }
 ```
 
-**每天北京时间凌晨 3 点备份**。用 `daily_at` 替换 `interval_hours`，时间包含时区偏移。首次启动时若已过当天的备份时间，会立即补做一次。
+| 角色 | 行为 | 默认存放位置 |
+| --- | --- | --- |
+| 主控端 A | 执行全库导出，校验压缩文件后主动推送 | `node/backups/` |
+| 被控端 B | 校验并保存归档，**不会自动导入 MariaDB** | `node/remote-backups/` |
 
-```json
-{
-  "backup": { "enabled": true, "daily_at": "03:00+08:00", "keep_days": 7 }
-}
-```
+两个目录都位于各自的 `node_dir` 下。接收端按自己的 `remote_keep_days` 清理收到的备份，从本机保存时间起算。双方启用后，[接管与回切](HANDOVER.zh-CN.md)会自动切换备份方向。只有当前主控端执行导出。
 
-LocSync 使用本机 `mariadb-dump --all-databases` 导出整个实例，包含系统权限表和 LocSync 进度，独立于 `sync.include`。请保护好备份文件，恢复时先在隔离实例验证。非事务表在导出期间仍有写入时，无法保证一致性。
+**备份范围**　`mariadb-dump --all-databases` 包含整个实例的业务库、系统权限表和 LocSync 进度。即使 `sync.include` 只订阅一张表，开启推送也会将全库备份交给对端。请确认对端有权保存全部数据。TLS 保护传输，磁盘上的 `.sql.gz` 是压缩明文。请保护目录权限，先在隔离实例验证恢复。非事务表在导出期间仍有写入时，无法保证一致性。
 
-备份保存在本机 `node_dir/backups/`（默认 `node/backups/`），文件名使用 UTC 时间，格式为 `.sql.gz`。请将节点目录放在网站同步目录之外。备份沿用 `sync.snapshot_timeout_seconds` 和 `sync.max_snapshot_mb`。新文件通过压缩完整性校验并保存后，才会清理超过保留天数的 LocSync 备份。失败后 5 分钟重试。异地留存请另行安排。
+### 调度和留存
 
-可用 `backup.max_total_mb` 限制已完成备份的总大小，0 表示仅按天保留。清理始终保留最新成功的一份，即使它单独超过上限。首次快照与备份串行导出。顶层 `min_free_mb` 默认为 256，写入大文件和队列前检查可用空间。容量单位为 MiB，请额外预留临时文件、数据库导入和磁盘分配开销。
+- 没有本机历史备份时，间隔模式立即执行首份备份。后续从上次成功完成起算。`interval_hours` 设为 `24` 可每隔一天备份。每天北京时间凌晨 3 点执行时，用 `"daily_at": "03:00+08:00"` 替换 `"interval_hours": 6`，两项只能选一项。首次启动已过当天时间时会立即补做。
+- 首次快照与定时备份串行导出。导出失败后 5 分钟重试。`sync.snapshot_timeout_seconds` 控制导出超时和发送端等待归档确认的时长。两端的 `sync.max_snapshot_mb` 限制单个压缩文件大小。
+- `backup.max_total_mb` 限制本机导出目录容量，`backup.remote_max_total_mb` 限制本机接收目录容量。默认值 `0` 表示仅按天保留。各目录在成功保存归档后清理，始终保留最近成功的一份。容量单位为 MiB。顶层 `min_free_mb` 默认 256，需为新文件预留足够空间。
+- 推送失败按 `sync.retry_seconds` 重试，断线后按字节续传。首次开启和重启后，程序会补传本机仍保留且尚未获得该对端确认的归档。**本机保留策略在对端离线时仍然生效。** 请让保留时间和容量覆盖预计离线时长。清理未确认文件时会记录日志和 `LastUnconfirmedRemoval`。
+
+### 确认异地备份已送达
+
+完成首次数据库位点确认后，主控端通过同一端口的独立 TLS 连接推送归档，无需额外开放端口或配置 SSH。被控端核对 SHA-256 和 gzip 完整性，文件落盘后才确认。同名文件内容不一致时拒绝覆盖。
+
+在两端执行 `./locsync status config.json`。主控端的 `RemoteBackup` 为 `idle`、`PendingBackups` 为 `0`，且两端 `LastRemoteBackup` 显示相同的非空文件名时，表示这份备份已确认。按文件名在被控端的 `node_dir/remote-backups/` 中查看。`LastBackup` 仅表示本机导出成功。
 
 ## 快速开始
 
@@ -177,6 +190,7 @@ cd /opt/locsync
 - `status` 输出 JSON。`SourceGTID`、`ReadGTID` 和 `AppliedGTID` 分别是源库、已采集及对端已提交的位点。接收端从心跳获得源位点。`Pending` 与 `QueueBytes` 表示发送端尚未确认的队列。`ObservedCaughtUp` 只反映最近观察到的数据库进度。
 - 用 `Files`、`FileCommit`、`Backup`、`LastBackup` 检查最近的文件批次和备份。`Heartbeat`、`Updated` 和 `FileCommit` 使用 Unix 秒。失联、状态过期、`Blocked`、`CaptureError`、`LocalDrift` 或文件与备份故障会返回非零退出码，可接入现有监控。查看日志用 `journalctl -u locsync -n 50`。
 - `verify` 比较 GTID、业务表定义及 `CHECKSUM TABLE ... EXTENDED`、受管文件内容与清单。校验会读取全表和文件，需有相应权限。它不检查账号、外部依赖和所有数据库对象。切换请按[接管手册](HANDOVER.zh-CN.md)操作。
+- **从 v0.2.0 升级**时保留原配置、配对证书、节点目录和数据库进度，先更新被控端再更新主控端。两端执行 `./locsync version` 确认均为 `v0.3.0` 后，再添加异地备份字段。旧配置继续按原计划执行本机备份。
 - **从 v0.1.0 升级**时保留两端配置、配对、节点目录及数据库进度。协议已更新，两端必须同时升级。先停发送端、再停接收端，替换程序后按相反顺序启动。先在当前方向完成一次同步和核验。已手动切换的部署保留已有轮次，使用手动流程。
 - 节点目录不能与同步目录重叠，配置文件和配对证书也不能放在同步目录里。首次数据库初始化成功、位点确认后才允许文件发布。
 
@@ -275,7 +289,7 @@ journalctl -u locsync -f
 
 顶层 `service` 默认是 `locsync.service`。快捷切换通过 `/usr/bin/systemctl` 管理该服务，单元的启动命令应使用本机程序和配置文件的绝对路径。配置双向角色前按[手册](HANDOVER.zh-CN.md)准备好两端的目录挂载。
 
-文件同步或在线核验需要将 `max_connections` 设为至少 2。使用固定端口时，为 `files.source_port` 分配与数据库连接不同的源端口。根据实际负载在两端配置 `max_snapshot_mb`、`max_transaction_mb` 和 `snapshot_timeout_seconds`。状态中的 `SecondsSinceAck` 表示距上次数据库确认的秒数，-1 表示还未收到确认。升级时请同时更新两端程序。
+文件同步、在线核验或异地备份需要将 `max_connections` 设为至少 2。异地备份与 `files` 或 `reverse` 一起启用时至少为 3，模板值为 32。`backup.source_port` 为主控端备份连接的源端口，默认 `0` 由系统分配。固定时应与 `source_port` 和 `files.source_port` 各不相同。根据实际负载在两端配置 `max_snapshot_mb`、`max_transaction_mb` 和 `snapshot_timeout_seconds`。状态中的 `SecondsSinceAck` 表示距上次数据库确认的秒数，-1 表示还未收到确认。升级时请同时更新两端程序。
 
 ## 许可证
 

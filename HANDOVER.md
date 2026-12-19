@@ -4,7 +4,7 @@
 
 A is the original primary and B is the remote standby. Reverse replication **swaps the roles and starts a new one-way stream**. Operators control the handover. LocSync does not elect a primary, fence a failed host, enable application writes or change DNS.
 
-## Quick switch (v0.2.0, systemd)
+## Quick switch (v0.3.0, systemd)
 
 After setup, run **one command per host** from `/opt/locsync`. Pause application writes on the old primary and let replication catch up, including files. Then work from left to right.
 
@@ -16,6 +16,14 @@ After setup, run **one command per host** from `/opt/locsync`. Pause application
 With writes paused, `follow` compares GTIDs, subscribed table definitions and checksums, and confirmed file inventories against local files. The standby saves the handover record and the former primary starts listening. `takeover` rechecks that record and the local log position, starts reverse replication and verifies both nodes again. Both commands manage the local service and generation. Preserve the original JSON, certificates, entire node directory and `_locsync.progress`.
 
 **Wait for the second command to succeed and print `verified` before allowing writes on the new primary.** Test the application before routing traffic. Keep writers on the former primary disabled, including scheduled jobs, background workers and maintenance sessions. LocSync leaves application fencing, database global settings and DNS under operator control. Schedule a maintenance window for full scans of managed tables and files.
+
+### Off-site backups during a switch
+
+Configure [scheduled full backups and off-site delivery](README.md#scheduled-full-backups-and-off-site-delivery) at the top level of both `config.json` files. Enable both `backup.enabled` and `backup.push_remote`. Keep these settings outside `reverse`. Allow at least 3 for `max_connections` in both receiver profiles.
+
+- A sends its backups to B while A is primary. After promotion B follows its own local schedule. Once A reconnects and acknowledges the database position, B sends any pending archives still retained locally. Failback restores A → B.
+- Each host keeps local dumps in `node_dir/backups/` and received archives in `node_dir/remote-backups/`. Switching roles never imports or sends back a received archive. Each directory is cleaned at the next successful save to that directory.
+- `verified` covers the database and managed files. Handover commands do not wait for backup transfers. To confirm the latest delivery before a planned switch, run `./locsync status config.json` and check for `PendingBackups` at 0 with the expected `LastRemoteBackup` filename on both hosts.
 
 ### When A is offline
 

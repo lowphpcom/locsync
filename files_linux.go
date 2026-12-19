@@ -396,22 +396,6 @@ func (s settings) pushTree(cfg *tls.Config, root *os.Root, m manifest, delta boo
 	return nil
 }
 
-func copyStream(dst io.Writer, src io.Reader, c *tls.Conn, n int64, wait time.Duration, sending bool) error {
-	for n > 0 {
-		if sending {
-			c.SetWriteDeadline(time.Now().Add(wait))
-		} else {
-			c.SetReadDeadline(time.Now().Add(wait))
-		}
-		size := min(n, int64(1<<20))
-		if _, err := io.CopyN(dst, src, size); err != nil {
-			return err
-		}
-		n -= size
-	}
-	return nil
-}
-
 type owners struct{ users, groups map[string]int }
 
 func (o owners) ids(e entry) (int, int, error) {

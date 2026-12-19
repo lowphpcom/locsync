@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md) · [MIT License](LICENSE)
 
-**v0.2.0** adds `follow` and `takeover` for systemd deployments. Run one command per host. [Setup and switching order](HANDOVER.md) · [Release notes](CHANGELOG.md)
+**v0.3.0** supports [scheduled full backups and off-site delivery](#scheduled-full-backups-and-off-site-delivery). [Failover and failback](HANDOVER.md) · [Release notes](CHANGELOG.md)
 
 LocSync is a companion sync tool for the **WNMP ecosystem**. We recommend using LocSync with WNMP to replicate MariaDB databases and website files across servers.
 
@@ -14,7 +14,8 @@ LocSync copies MariaDB databases and a Linux directory from one sender to one re
 Sender                      TLS 1.3                     Receiver
 MariaDB   ── snapshot + GTID row events ──────────────▶ MariaDB
 Directory ── inventory + changed files ───────────────▶ Directory
-                   one TCP port, two connections
+Full dump ── scheduled .sql.gz transfer (optional) ───▶ Backup directory
+              one TCP port, independent connections
 ```
 
 The streams run independently over mutually authenticated TLS. Replication needs neither SSH access nor a public MariaDB port.
@@ -33,31 +34,43 @@ A typical deployment serves traffic on A and keeps B ready in another location. 
 
 Compare peak commit latency, CPU, disk I/O and bandwidth before and after deployment. Track both GTID positions and the last completed file batch. An accidental database deletion also reaches the replica. Retain independent historical backups for point-in-time recovery.
 
-## Scheduled full database backups
+## Scheduled full backups and off-site delivery
 
-Configure the top-level `backup` object in `config.json` and restart LocSync. Backups are off by default. Only the active sender runs them, using its local settings. Enable backups on both hosts if the standby should take over the schedule when promoted.
-
-**Every 6 hours, with 7 days of retention**. The first run starts immediately when no backup exists. Subsequent intervals start at the last successful completion. Use `24` for a 24-hour interval.
+**A takes a full backup every 6 hours, keeps it for 3 days and sends it to B for 7 days.** Merge this top-level `backup` object into `config.json` on **both hosts**. Restart B first, then A. The templates disable both backups and delivery. For local backups only, set `enabled` to `true` on the sender and leave `push_remote` set to `false`.
 
 ```json
 {
-  "backup": { "enabled": true, "interval_hours": 6, "keep_days": 7 }
+  "backup": {
+    "enabled": true,
+    "interval_hours": 6,
+    "keep_days": 3,
+    "push_remote": true,
+    "remote_keep_days": 7
+  }
 }
 ```
 
-**Daily at 03:00 UTC+08:00**. Replace `interval_hours` with `daily_at`, including the UTC offset. If the first startup is after today's scheduled time, the first backup runs immediately.
+| Role | Action | Default location |
+| --- | --- | --- |
+| Sender A | Dumps the instance, verifies the compressed file and pushes it | `node/backups/` |
+| Receiver B | Verifies and stores the archive. **It never imports these backups into MariaDB.** | `node/remote-backups/` |
 
-```json
-{
-  "backup": { "enabled": true, "daily_at": "03:00+08:00", "keep_days": 7 }
-}
-```
+The two directories sit directly under each host’s `node_dir`, which defaults to `node`. The receiver applies its own `remote_keep_days` starting from the local time of storage. With both hosts configured, [failover and failback](HANDOVER.md) switch backup delivery automatically. Only the active sender runs dumps.
 
-LocSync runs local `mariadb-dump --all-databases` independently of `sync.include`. The dump includes privilege tables and LocSync progress. Protect these files and test restores in isolation. Concurrent writes to nontransactional tables can affect consistency.
+**Data scope** `mariadb-dump --all-databases` includes all databases, privilege tables and LocSync progress. Even if `sync.include` selects just one table, off-site delivery sends a dump of the whole instance. Give the receiver access only if it may hold all this data. TLS protects the transfer. The `.sql.gz` files are compressed plaintext on disk. Restrict directory access and test restores in isolation. Concurrent writes to nontransactional tables can affect consistency.
 
-Archives are local to `node_dir/backups/` (normally `node/backups/`) with UTC timestamps and a `.sql.gz` extension. Keep the node directory outside the synced tree. Backups use `sync.snapshot_timeout_seconds` and `sync.max_snapshot_mb`. LocSync removes expired archives only after verifying gzip integrity and publishing a new backup. Failed backups retry after five minutes. Arrange off-site storage separately.
+### Scheduling and retention
 
-Set `backup.max_total_mb` to cap completed archives by size. Zero selects age-based retention only. Cleanup always keeps the latest successful archive, even when it exceeds the cap. Initial snapshots and scheduled dumps run one at a time. The top-level `min_free_mb` defaults to 256 and is checked before large writes and queue updates. Sizes use MiB. Reserve additional room for temporary files, imports and filesystem overhead.
+- Interval mode starts immediately when there is no local backup. Each new interval starts at the last successful completion. Use `24` for daily intervals. To run at 03:00 UTC+08:00 each day, replace `"interval_hours": 6` with `"daily_at": "03:00+08:00"`. Set only one of these fields. A first startup past today’s scheduled time triggers an immediate dump.
+- Initial snapshots and scheduled dumps run one at a time. Failed dumps retry after five minutes. `sync.snapshot_timeout_seconds` limits export time and the wait for archive confirmation. Both nodes enforce `sync.max_snapshot_mb` per compressed file.
+- `backup.max_total_mb` limits locally generated backups. `backup.remote_max_total_mb` limits incoming archives on this host. Both default to `0` for age-based retention only. Each directory is cleaned after a successful save and keeps at least the most recent successful archive. Sizes use MiB. Allow space for the new file plus the top-level `min_free_mb` reserve, which defaults to 256.
+- Transfers retry after `sync.retry_seconds` and resume at the saved byte offset. On first enablement and restart, the sender checks all retained local archives for missing receipts from the paired peer. **Local retention continues while the receiver is offline.** Size both limits for the expected outage. When cleanup removes an unconfirmed file, LocSync logs its name and sets `LastUnconfirmedRemoval`.
+
+### Confirm delivery
+
+After the first database position acknowledgement, the sender opens a separate TLS connection on the existing port. No extra listener or SSH access is needed. The receiver checks SHA-256 and gzip integrity and confirms durable storage. A different file with the same name is rejected.
+
+Run `./locsync status config.json` on both nodes. Look for `RemoteBackup` set to `idle` and `PendingBackups` at `0` on the sender, with the same nonempty `LastRemoteBackup` filename on both nodes. Find that file in `node_dir/remote-backups/` on the receiver. `LastBackup` tracks the local dump only.
 
 ## Quick start
 
@@ -177,6 +190,7 @@ cd /opt/locsync
 - `status` prints JSON. `SourceGTID`, `ReadGTID` and `AppliedGTID` identify the source head, captured position and last applied position. The receiver learns the head from heartbeats. `Pending` and `QueueBytes` measure unacknowledged work on the sender. `ObservedCaughtUp` describes the last observed database progress only.
 - Inspect `Files`, `FileCommit`, `Backup` and `LastBackup`. `Heartbeat`, `Updated` and `FileCommit` use Unix seconds. The command exits nonzero on disconnect, stale state, `Blocked`, `CaptureError`, `LocalDrift` or file and backup failures. Use that result in monitoring and inspect `journalctl -u locsync -n 50`.
 - `verify` compares GTIDs, selected table definitions, `CHECKSUM TABLE ... EXTENDED` results and the managed files against confirmed inventories. Grant appropriate access and plan for full table and file reads. Check accounts, external dependencies and other database objects separately. See the [handover guide](HANDOVER.md) for switching.
+- **When upgrading from v0.2.0**, preserve configuration, pairing, node directories and database progress. Update the receiver first, then the sender. Run `./locsync version` on both hosts and confirm `v0.3.0` before adding off-site settings. Existing configurations keep their local schedules.
 - **When upgrading from v0.1.0**, preserve the configurations, pairing, node directories and database progress. Both wire protocols changed. Stop the sender first, then the receiver. Replace both binaries and start in reverse order. Complete and verify replication in the current direction first. Existing manual switches retain their generation and use the manual workflow.
 - Keep the node directory separate from the synchronized tree. Store configuration and pairing certificates outside it. Initial file publication waits for database initialization and position acknowledgement.
 
@@ -275,7 +289,7 @@ journalctl -u locsync -f
 
 The top-level `service` defaults to `locsync.service`. Quick switching manages it with `/usr/bin/systemctl`. Use absolute paths to the binary and JSON in the service command. Follow the [handover guide](HANDOVER.md) to prepare directory mounts on both hosts before enabling role changes.
 
-Keep `max_connections` at least 2 for file sync or live verification. If using fixed ports, give `files.source_port` a different value from the database source port. Align `max_snapshot_mb`, `max_transaction_mb` and `snapshot_timeout_seconds` with the workload on both hosts. In status output, `SecondsSinceAck` counts seconds since the last database acknowledgement. A value of -1 means none has arrived yet. Upgrade both nodes together.
+Use at least 2 for `max_connections` with file sync, live verification or off-site backups. Off-site backups alongside `files` or `reverse` require at least 3. The template uses 32. The sender’s `backup.source_port` defaults to `0` for automatic assignment. Fixed values must differ from `source_port` and `files.source_port`. Align `max_snapshot_mb`, `max_transaction_mb` and `snapshot_timeout_seconds` with the workload on both hosts. In status output, `SecondsSinceAck` counts seconds since the last database acknowledgement. A value of -1 means none has arrived yet. Upgrade both nodes together.
 
 ## License
 

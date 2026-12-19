@@ -8,6 +8,8 @@ import (
 	"log"
 )
 
+func (s settings) receiveBackup(wire) error { return errors.New("backup reception requires Linux") }
+
 func (s settings) watchFiles(_ *tls.Config) { log.Print("files require Linux inotify") }
 
 type fileReceiver struct{}

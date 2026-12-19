@@ -1,5 +1,31 @@
 # LocSync · 更新记录 / Changelog
 
+## v0.3.0
+
+### 中文
+
+**全库备份支持自动推送到异地。** 只在当前主控端执行导出。被控端仅保存 `.sql.gz`，不会自动导入。接管与回切后，推送随当前角色换向。
+
+- 两端在 `config.json` 中启用 `backup.enabled` 和 `backup.push_remote`。示例每 6 小时备份，本机保留 3 天，异地保留 7 天。支持每日定时和两端独立容量限制。
+- 沿用现有端口和双向认证 TLS，支持断点续传、失败重试、重启补传、SHA-256 与 gzip 校验。`status` 可查看最近确认的文件名、待推送数量和清理时仍未确认的文件。
+- 定时备份包含整个实例和权限表，独立于 `sync.include`。对端离线期间本地留存限制仍然生效。
+
+**升级**　从 v0.2.0 升级时保留配置、证书、节点目录及数据库进度。先升级被控端，再升级主控端。两端核对 `./locsync version` 后按需启用。旧配置不会自动推送全库备份。
+
+[中文配置与验证](README.zh-CN.md#定时全库备份与异地推送) · [接管与回切](HANDOVER.zh-CN.md)
+
+### English
+
+**Automatic off-site delivery for full MariaDB backups.** Only the active sender runs dumps. The receiver stores `.sql.gz` files without importing them. Delivery follows the current roles across failover and failback.
+
+- Enable `backup.enabled` and `backup.push_remote` in both `config.json` files. The example takes a dump every 6 hours and keeps 3 days locally and 7 days off-site. Daily schedules and separate storage limits are supported.
+- Transfers use mutual TLS on the existing port, resume by byte offset, retry across restarts and verify SHA-256 and gzip integrity. `status` reports the last acknowledged file, pending count and last file removed without confirmation.
+- Scheduled backups include the whole instance and privilege tables regardless of `sync.include`. Local retention remains in effect during outages.
+
+**Upgrade**　Keep configuration, certificates, node directories and database progress when upgrading from v0.2.0. Update the receiver first, then the sender. Check `./locsync version` on both before opting in. Existing configurations leave off-site delivery disabled.
+
+[Setup and verification](README.md#scheduled-full-backups-and-off-site-delivery) · [Failover and failback](HANDOVER.md)
+
 ## v0.2.0
 
 ### 中文

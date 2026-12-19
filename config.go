@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"crypto/tls"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net"
@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -42,8 +41,8 @@ type settings struct {
 	Generation    uint64          `json:"generation"`
 	handoff       *handoff
 	localIdentity []byte
-	fileTLS       *tls.Config
-	fileOnce      *sync.Once
+	backupWake    chan struct{}
+	backupPeer    [sha256.Size]byte
 
 	TLS            certificatePolicy `json:"tls"`
 	Files          *fileConfig       `json:"files"`
@@ -61,7 +60,7 @@ type settings struct {
 }
 
 func readSettings(path string) (settings, error) {
-	s := settings{configPath: path, fileOnce: new(sync.Once), TLS: defaultPolicy()}
+	s := settings{configPath: path, TLS: defaultPolicy()}
 	if !strings.EqualFold(filepath.Ext(path), ".json") {
 		return s, errors.New("expected .json configuration")
 	}
@@ -153,6 +152,21 @@ func (s settings) validateRole() error {
 		}
 		if s.Sync == nil || !strings.HasPrefix(f.Root, "/") || filepath.ToSlash(filepath.Clean(f.Root)) != f.Root || f.Root == "/" || f.Debounce < 10 || f.Debounce > 60000 || f.Rescan < 10 || f.Rescan > 86400 || (s.Role == "receiver" && (s.MaxConnections < 2 || f.SourcePort != 0)) || (f.SourcePort != 0 && f.SourcePort == s.SourcePort) {
 			return errors.New("invalid Linux files settings")
+		}
+	}
+	if s.remoteBackups() {
+		port := s.Backup.SourcePort
+		if s.Role == "sender" && port != 0 && (port == s.SourcePort || s.Files != nil && port == s.Files.SourcePort) {
+			return errors.New("backup.source_port must differ from database and file source ports")
+		}
+		if s.Role == "receiver" {
+			needed := 2 // database and backup
+			if s.Files != nil || s.Reverse != nil {
+				needed++
+			}
+			if s.MaxConnections < needed {
+				return errors.New("increase max_connections to allow simultaneous backup and replication sessions")
+			}
 		}
 	}
 	if s.Generation > 0 && s.Sync == nil {
