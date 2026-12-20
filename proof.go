@@ -20,13 +20,14 @@ import (
 
 type proof struct {
 	Key, Position, Data, Files, Local string
+	Mroonga                           bool
 	Generation                        uint64
 	Include                           selection
 }
 
 var counterPattern = regexp.MustCompile(" AUTO_INCREMENT=[0-9]+")
 
-func dataProof(c *client.Conn, filter selection) (string, error) {
+func dataProof(c *client.Conn, filter selection, mroonga bool) (string, error) {
 	rows, err := query(c, "SELECT TABLE_SCHEMA,TABLE_NAME,COALESCE(ENGINE,'VIEW') FROM information_schema.TABLES ORDER BY BINARY TABLE_SCHEMA,BINARY TABLE_NAME")
 	if err != nil {
 		return "", err
@@ -34,7 +35,7 @@ func dataProof(c *client.Conn, filter selection) (string, error) {
 	h := sha256.New()
 	enc := json.NewEncoder(h)
 	for _, r := range rows {
-		if !filter.includes(r[0], r[1]) || strings.EqualFold(r[2], "Mroonga") {
+		if !filter.includes(r[0], r[1]) || (!mroonga && strings.EqualFold(r[2], "Mroonga")) {
 			continue
 		}
 		name := quoteID(r[0]) + "." + quoteID(r[1])
@@ -83,6 +84,13 @@ func (s settings) measure(p proof, freeze bool) (proof, error) {
 	if s.Role == "sender" {
 		p.Position = p.Local
 	} else {
+		supported, e := supportsMroonga(c)
+		if e != nil {
+			return p, e
+		}
+		if p.Mroonga != supported {
+			return p, errors.New("receiver Mroonga support changed; reconnect before verification")
+		}
 		rows, e := query(c, "SELECT stream_id,gtid FROM _locsync.progress WHERE id=1")
 		if e != nil {
 			return p, e
@@ -94,7 +102,7 @@ func (s settings) measure(p proof, freeze bool) (proof, error) {
 	if p.Generation != s.Generation || !validPosition(p.Position) {
 		return p, errors.New("wrong generation or missing GTID")
 	}
-	p.Data, err = dataProof(c, p.Include)
+	p.Data, err = dataProof(c, p.Include, p.Mroonga)
 	if err != nil {
 		return p, err
 	}
@@ -165,8 +173,12 @@ func (s settings) sendProof(action string) error {
 		return err
 	}
 	s.localIdentity = rot.identity.Raw
-	cfg.NextProtos = []string{s.channel("locsync/db/2")}
-	p, err := s.measure(proof{Key: generationKey(rot.identity.Raw, s.Sync, s.Generation), Generation: s.Generation, Include: s.Sync.Include}, false)
+	cfg.NextProtos = []string{s.channel(dbProtocol)}
+	var h health
+	if err := readJSON(filepath.Join(s.NodeDir, "status.json"), &h); err != nil {
+		return err
+	}
+	p, err := s.measure(proof{Key: generationKey(rot.identity.Raw, s.Sync, s.Generation), Generation: s.Generation, Include: s.Sync.Include, Mroonga: h.Mroonga}, false)
 	if err != nil {
 		return err
 	}
@@ -240,6 +252,7 @@ func (s settings) checkPromotion(h *handoff) error {
 
 type checkpoint struct {
 	LocalDrift              bool
+	Mroonga                 bool
 	Stream, Position, Local string
 	Scope                   selection
 	At                      time.Time
@@ -259,7 +272,7 @@ func (s settings) saveApplied(c *client.Conn, m message, pos string, cp *checkpo
 			drift = drift || !localAdvance(cp.Local, g, window)
 		}
 	}
-	*cp = checkpoint{LocalDrift: drift, Stream: m.Key, Position: pos, Local: g, Scope: m.Include, At: time.Now().UTC()}
+	*cp = checkpoint{LocalDrift: drift, Mroonga: m.Mroonga, Stream: m.Key, Position: pos, Local: g, Scope: m.Include, At: time.Now().UTC()}
 	s.state.update(func(h *health) { h.LocalDrift = drift })
 	return writeJSON(filepath.Join(s.NodeDir, "applied.json"), cp)
 }

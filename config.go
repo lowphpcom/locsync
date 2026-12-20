@@ -102,11 +102,21 @@ func readSettings(path string) (settings, error) {
 		}
 	}
 	if s.Backup != nil {
+		if s.Backup.Dir == "" {
+			s.Backup.Dir = defaultBackupDir
+		} else if trimmed := strings.TrimRight(s.Backup.Dir, "/"); trimmed != "" {
+			s.Backup.Dir = trimmed
+		}
 		if err := s.Backup.validate(); err != nil {
 			return s, err
 		}
 		if s.Backup.Enabled && s.Sync == nil {
 			return s, errors.New("backup requires sync")
+		}
+		if s.Backup.Enabled {
+			if err := s.checkBackupDir(); err != nil {
+				return s, err
+			}
 		}
 	}
 	if s.Reverse != nil {

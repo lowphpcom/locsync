@@ -4,7 +4,7 @@
 
 以下示例中，A 是原主服务器，B 是异地备用服务器。反向同步指**交换两台机器的职责后，从新主控端单向推送**。切换由运维人员发起。LocSync 不负责仲裁、隔离故障服务器、开放业务写入或自动更改 DNS。
 
-## 快捷切换（v0.3.0，systemd）
+## 快捷切换（v0.3.1，systemd）
 
 一次配置后，**每台机器各执行一条命令**。下表命令在各自的 `/opt/locsync` 目录执行。先停旧主业务写入，保持同步运行直至数据库和文件追平，再按从左到右的顺序执行。
 
@@ -22,7 +22,8 @@
 在两端的 `config.json` 顶层配置[定时全库备份与异地推送](README.zh-CN.md#定时全库备份与异地推送)，将 `backup.enabled` 和 `backup.push_remote` 都设为 `true`。无需在 `reverse` 中重复填写。两种方向的接收配置均应设置 `max_connections` 至少为 3。
 
 - A 主控时由 A 备份并推送到 B。B 接管后按 B 的本机计划备份，A 重新连接并确认数据库位点后，B 向 A 补传仍在本机保留的待发备份。切回 A 后恢复 A → B。
-- 各主机的 `node_dir/backups/` 存放本机导出，`node_dir/remote-backups/` 存放收到的归档。换向不会导入或回推收到的文件。各目录在下一次成功写入归档时执行清理。
+- 各主机保留自己的 `backup.dir` 和 [systemd 备份挂载](deploy/backup.conf)。A → B 直接使用该目录，默认为 `/home/locsync-backup`。B → A 时两端使用各自的 `reverse/` 子目录。切换后核对 `BackupDir`。接收的归档与本机导出分开保存，各目录在下一次成功写入归档时执行清理。
+- 切换前检查被控端的 `Mroonga` 状态。如果此前不支持该引擎，在开放业务前重建所需索引并验证检索功能。索引写入进程只在当前主机运行。
 - `verified` 核对数据库与受管文件。若希望最近一份备份也送达，请在计划切换前执行 `./locsync status config.json`，核对 `PendingBackups` 为 0，且两端 `LastRemoteBackup` 都是预期的文件名。交接命令不会等待异地备份完成。
 
 ### A 突然离线

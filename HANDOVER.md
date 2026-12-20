@@ -4,7 +4,7 @@
 
 A is the original primary and B is the remote standby. Reverse replication **swaps the roles and starts a new one-way stream**. Operators control the handover. LocSync does not elect a primary, fence a failed host, enable application writes or change DNS.
 
-## Quick switch (v0.3.0, systemd)
+## Quick switch (v0.3.1, systemd)
 
 After setup, run **one command per host** from `/opt/locsync`. Pause application writes on the old primary and let replication catch up, including files. Then work from left to right.
 
@@ -22,7 +22,8 @@ With writes paused, `follow` compares GTIDs, subscribed table definitions and ch
 Configure [scheduled full backups and off-site delivery](README.md#scheduled-full-backups-and-off-site-delivery) at the top level of both `config.json` files. Enable both `backup.enabled` and `backup.push_remote`. Keep these settings outside `reverse`. Allow at least 3 for `max_connections` in both receiver profiles.
 
 - A sends its backups to B while A is primary. After promotion B follows its own local schedule. Once A reconnects and acknowledges the database position, B sends any pending archives still retained locally. Failback restores A → B.
-- Each host keeps local dumps in `node_dir/backups/` and received archives in `node_dir/remote-backups/`. Switching roles never imports or sends back a received archive. Each directory is cleaned at the next successful save to that directory.
+- Each host keeps its own `backup.dir` and [systemd backup mount](deploy/backup.conf). A → B uses that directory directly (default `/home/locsync-backup`). B → A uses its `reverse/` subdirectory on both nodes. Check `BackupDir` after switching. Received archives stay separate from local exports. Each directory is cleaned at the next successful save to that directory.
+- Check the receiver's `Mroonga` status before switching. If it was unsupported, rebuild required indexes and verify search before serving traffic. Run index writers only on the active primary.
 - `verified` covers the database and managed files. Handover commands do not wait for backup transfers. To confirm the latest delivery before a planned switch, run `./locsync status config.json` and check for `PendingBackups` at 0 with the expected `LastRemoteBackup` filename on both hosts.
 
 ### When A is offline

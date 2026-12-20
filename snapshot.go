@@ -144,7 +144,7 @@ func execute(c *client.Conn, sql string, args ...any) error {
 
 const schemas = "SCHEMA_NAME NOT IN ('mysql','sys','performance_schema','information_schema','_locsync')"
 
-func (v *syncConfig) dumpArgs(c *client.Conn) ([]string, error) {
+func (v *syncConfig) dumpArgs(c *client.Conn, mroonga bool) ([]string, error) {
 	list, err := query(c, "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE "+schemas+" ORDER BY SCHEMA_NAME")
 	if err != nil {
 		return nil, err
@@ -201,7 +201,9 @@ func (v *syncConfig) dumpArgs(c *client.Conn) ([]string, error) {
 		switch strings.ToLower(engine) {
 		case "innodb", "view":
 		case "mroonga":
-			args = append(args, "--ignore-table="+db+"."+t)
+			if !mroonga {
+				args = append(args, "--ignore-table="+db+"."+t)
+			}
 		default:
 			return nil, fmt.Errorf("unsupported nontransactional or unknown engine %s for %s.%s", engine, db, t)
 		}
@@ -242,10 +244,11 @@ func (s settings) tool(ctx context.Context, in io.Reader, out io.Writer, args ..
 }
 
 type archive struct {
-	Key  string
-	GTID string
-	Hash string
-	Size int64
+	Mroonga bool `json:",omitempty"`
+	Key     string
+	GTID    string
+	Hash    string
+	Size    int64
 }
 type dumpWriter struct {
 	zip     *gzip.Writer
@@ -284,7 +287,7 @@ func digest(f *os.File) (string, error) {
 	_, err := io.Copy(h, f)
 	return hex.EncodeToString(h.Sum(nil)), err
 }
-func (s settings) snapshot(key string) (archive, error) {
+func (s settings) snapshot(key string, mroonga bool, tables [][2]string) (archive, error) {
 	exports.Lock()
 	defer exports.Unlock()
 	var a archive
@@ -299,7 +302,7 @@ func (s settings) snapshot(key string) (archive, error) {
 			if e != nil {
 				return a, e
 			}
-			if h == a.Hash && s.canResume(a.GTID) {
+			if h == a.Hash && a.Mroonga == mroonga && s.canResume(a.GTID) {
 				return a, nil
 			}
 		}
@@ -308,10 +311,21 @@ func (s settings) snapshot(key string) (archive, error) {
 	if err != nil {
 		return a, err
 	}
-	args, err := s.Sync.dumpArgs(c)
-	c.Close()
+	defer c.Close()
+	args, err := s.Sync.dumpArgs(c, mroonga)
 	if err != nil {
 		return a, err
+	}
+	// Mroonga has no transactional read view. Hold its selected tables
+	// stable across the snapshot GTID and data export. Closing c releases them.
+	if mroonga && len(tables) > 0 {
+		var locks []string
+		for _, t := range tables {
+			locks = append(locks, quoteID(t[0])+"."+quoteID(t[1])+" READ")
+		}
+		if err = execute(c, "LOCK TABLES "+strings.Join(locks, ", ")); err != nil {
+			return a, fmt.Errorf("Mroonga snapshot lock: %w", err)
+		}
 	}
 	f, err := os.CreateTemp(s.NodeDir, ".snapshot-*")
 	if err != nil {
@@ -325,6 +339,11 @@ func (s settings) snapshot(key string) (archive, error) {
 	if err = s.tool(ctx, nil, w, args...); err != nil {
 		return a, fmt.Errorf("mariadb-dump: %w", err)
 	}
+	if mroonga && len(tables) > 0 {
+		if err = execute(c, "UNLOCK TABLES"); err != nil {
+			return a, fmt.Errorf("Mroonga snapshot lock lost: %w", err)
+		}
+	}
 	if err = w.zip.Close(); err != nil {
 		return a, err
 	}
@@ -332,7 +351,7 @@ func (s settings) snapshot(key string) (archive, error) {
 	if len(matches) != 1 {
 		return a, errors.New("expected one commented MariaDB snapshot GTID in dump footer")
 	}
-	a = archive{Key: key, GTID: string(matches[0][1])}
+	a = archive{Key: key, GTID: string(matches[0][1]), Mroonga: mroonga}
 	if _, err = mysql.ParseMariadbGTIDSet(a.GTID); err != nil {
 		return a, err
 	}

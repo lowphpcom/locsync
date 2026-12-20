@@ -259,14 +259,14 @@ func (s settings) captureOnce() error {
 	if err != nil {
 		return err
 	}
-	tables, err := query(db, "SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE ENGINE='Mroonga'")
+	tables, err := mroongaTables(db, s.Sync.Include)
 	db.Close()
 	if err != nil {
 		return err
 	}
-	source.derived = map[[2]string]bool{}
+	source.mroonga = map[[2]string]bool{}
 	for _, t := range tables {
-		source.derived[[2]string{t[0], t[1]}] = true
+		source.mroonga[t] = true
 	}
 	return source.consume(ctx, pos, head, false, func(b batch) error {
 		if err := s.enqueue(pos, b); err != nil {
@@ -278,7 +278,8 @@ func (s settings) captureOnce() error {
 		return nil
 	})
 }
-func (s settings) drain(w wire, position string) error {
+func (s settings) drain(w wire, position string, mroonga bool) error {
+	var sampled time.Time
 	for {
 		var window [][]byte
 		var size int64
@@ -302,11 +303,19 @@ func (s settings) drain(w wire, position string) error {
 				continue
 			case <-time.After(min(s.timeout()/3, 5*time.Second)):
 			}
-			head, e := s.source().head(context.Background())
-			if e != nil {
-				return e
+		}
+		// A busy stream may never send an idle heartbeat. Carry a sampled
+		// source head on the last transaction without polling for every row.
+		var head string
+		if len(window) == 0 || time.Since(sampled) >= 2*time.Second {
+			head, err = s.source().head(context.Background())
+			if err != nil {
+				return err
 			}
+			sampled = time.Now()
 			s.state.update(func(h *health) { h.SourceGTID = head })
+		}
+		if len(window) == 0 {
 			if err = w.send(message{Kind: "ping", Position: head}); err != nil {
 				return err
 			}
@@ -317,7 +326,17 @@ func (s settings) drain(w wire, position string) error {
 				return errors.New("corrupt queue")
 			}
 			position = string(p)
-			if err = w.send(message{Kind: "transaction", Size: int64(len(raw)), More: i+1 < len(window)}); err != nil {
+			if !mroonga {
+				raw, err = withoutMroonga(raw, s.Sync.TxMB)
+				if err != nil {
+					return err
+				}
+			}
+			frame := message{Kind: "transaction", Size: int64(len(raw)), More: i+1 < len(window)}
+			if !frame.More {
+				frame.Position = head
+			}
+			if err = w.send(frame); err != nil {
 				return err
 			}
 			if err = parts(w, raw, true); err != nil {

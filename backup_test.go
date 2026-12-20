@@ -2,6 +2,7 @@ package main
 
 import (
 	"compress/gzip"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,6 +10,54 @@ import (
 	"testing"
 	"time"
 )
+
+func TestBackupDirectories(t *testing.T) {
+	for _, role := range []string{"sender", "receiver"} {
+		t.Run(role, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join(role, "config.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg map[string]any
+			if err = json.Unmarshal(raw, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			b := cfg["backup"].(map[string]any)
+			if b["dir"] != defaultBackupDir {
+				t.Fatal("template default", b["dir"])
+			}
+			b["enabled"] = true
+			b["push_remote"] = true
+			file := filepath.Join(t.TempDir(), "config.json")
+			read := func() (settings, error) {
+				data, err := json.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(file, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				return readSettings(file)
+			}
+			delete(b, "dir")
+			s, err := read()
+			if err != nil || s.backupPath() != "/home/locsync-backup" {
+				t.Fatal("default", err)
+			}
+			b["dir"] = "/srv/dumps/" + role + "/"
+			s, err = read()
+			if err != nil || s.backupPath() != "/srv/dumps/"+role {
+				t.Fatal("custom", err)
+			}
+			for _, bad := range []string{"relative", "/", "/tmp/../www", "/home/wwwroot/db", "/home/wwwroot", "/home", "/tmp/\x00"} {
+				b["dir"] = bad
+				if _, err := read(); err == nil {
+					t.Errorf("accepted unsafe directory %q", bad)
+				}
+			}
+		})
+	}
+}
 
 func TestRemoteBackupSettings(t *testing.T) {
 	b := backupConfig{Enabled: true, Interval: 6, Keep: 3, PushRemote: true, RemoteKeep: 7}
@@ -94,7 +143,7 @@ func TestBackupCycle(t *testing.T) {
 	}
 	node := t.TempDir()
 	tool := filepath.Join(node, "dump")
-	s := settings{NodeDir: node, Backup: &backupConfig{Enabled: true, Interval: 6, Keep: 1}, Sync: &syncConfig{Tool: tool, MaxMB: 1, SnapshotTimeout: 5, Include: selection{"selected": {"one"}}}}
+	s := settings{NodeDir: node, Role: "sender", Backup: &backupConfig{Dir: filepath.Join(t.TempDir(), "daily"), Enabled: true, Interval: 6, Keep: 1}, Sync: &syncConfig{Tool: tool, MaxMB: 1, SnapshotTimeout: 5, Include: selection{"selected": {"one"}}}}
 	s.Files = &fileConfig{Root: node}
 	if _, err := s.backupDir(); err == nil {
 		t.Fatal("allowed public path")
@@ -157,5 +206,12 @@ echo 'SELECT 1;'`)
 	writeTool("exit 1")
 	if due, err := s.backupCycle(); err != nil || !due.Equal(next) {
 		t.Fatal("restart repeated backup")
+	}
+	m := newMonitor(s)
+	defer m.close()
+	m.Lock()
+	defer m.Unlock()
+	if m.h.BackupDir != dir || m.h.LastBackup != last.Format(time.RFC3339) {
+		t.Fatal("status lost backup history")
 	}
 }

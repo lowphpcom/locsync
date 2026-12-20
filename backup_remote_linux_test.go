@@ -35,7 +35,7 @@ func newBackupPair(t *testing.T, gen uint64) *backupPair {
 		mustBackup(t, err)
 		s := settings{NodeDir: dir, Role: role, Generation: gen, TimeoutSeconds: 3,
 			Sync:       &syncConfig{MaxMB: 8, SnapshotTimeout: 5, Retry: 1, Tool: "/no/database/tool"},
-			Backup:     &backupConfig{Enabled: true, Interval: 6, Keep: 3, PushRemote: true, RemoteKeep: 7},
+			Backup:     &backupConfig{Dir: dir + "-archives", Enabled: true, Interval: 6, Keep: 3, PushRemote: true, RemoteKeep: 7},
 			backupPeer: rot.peerID, state: &monitor{stop: make(chan struct{})},
 			backupWake: make(chan struct{}, 1)}
 		s.configureChannels(cfg)
@@ -142,7 +142,7 @@ func sampleBackup(t *testing.T, stamp time.Time) (archive, []byte) {
 func TestRemoteBackupResumeAndIntegrity(t *testing.T) {
 	p := newBackupPair(t, 0)
 	a, data := sampleBackup(t, time.Now())
-	file := filepath.Join(p.receiver.NodeDir, "remote-backups", a.Key)
+	file := filepath.Join(p.receiver.Backup.Dir, a.Key)
 	p.transfer(t, a, data[:10], 0, false)
 	if _, err := os.Stat(file); !os.IsNotExist(err) {
 		t.Fatal("published partial")
@@ -192,8 +192,14 @@ func TestBackupDeliveryAndReceipts(t *testing.T) {
 			mustBackup(t, err)
 			a, data := sampleBackup(t, time.Now())
 			mustBackup(t, os.WriteFile(filepath.Join(dir, a.Key), data, 0600))
-			inbound, err := s.archiveDir("remote-backups")
+			otherDirection := *s
+			otherDirection.Role = "receiver"
+			otherDirection.Generation ^= 1
+			inbound, err := otherDirection.backupDir()
 			mustBackup(t, err)
+			if dir == inbound || (gen%2 == 0) != (dir == s.Backup.Dir) {
+				t.Fatal("backup directions not isolated", gen, dir, inbound)
+			}
 			other, _ := sampleBackup(t, time.Now().Add(-time.Hour))
 			mustBackup(t, os.WriteFile(filepath.Join(inbound, other.Key), data, 0600))
 			q, err := s.pendingBackups(dir)
@@ -207,7 +213,7 @@ func TestBackupDeliveryAndReceipts(t *testing.T) {
 			if s.state.h.PendingBackups != 0 || s.state.h.LastRemoteBackup != a.Key || p.receiver.state.h.LastRemoteBackup != a.Key {
 				t.Fatal("missing confirmation")
 			}
-			got, err := os.ReadFile(filepath.Join(p.receiver.NodeDir, "remote-backups", a.Key))
+			got, err := os.ReadFile(filepath.Join(p.receiver.backupPath(), a.Key))
 			if err != nil || !bytes.Equal(data, got) {
 				t.Fatal("content mismatch", err)
 			}
@@ -235,11 +241,65 @@ func TestRemoteBackupOptIn(t *testing.T) {
 	checkPair(t, p.client, p.server, false)
 }
 
+func TestReceiverStatusAfterBackupMove(t *testing.T) {
+	p := newBackupPair(t, 0)
+	a, data := sampleBackup(t, time.Now())
+	p.transfer(t, a, data, 0, true)
+	s := p.receiver
+	previous := health{Role: s.Role, LastRemoteBackup: a.Key}
+	mustBackup(t, writeJSON(filepath.Join(s.NodeDir, "status.json"), previous))
+	old := s.Backup.Dir
+	s.Backup.Dir = old + "-moved"
+	mustBackup(t, os.Rename(old, s.Backup.Dir))
+	check := func(wantState, wantName string) {
+		t.Helper()
+		m := newMonitor(s)
+		defer m.close()
+		m.Lock()
+		defer m.Unlock()
+		if m.h.BackupDir != s.Backup.Dir || m.h.RemoteBackup != wantState || m.h.LastRemoteBackup != wantName {
+			t.Fatal("wrong receiver status", m.h)
+		}
+	}
+	check("stored", a.Key)
+	s.Backup.Dir = old
+	check("waiting", "")
+}
+
+func TestPrivateBackupDirectory(t *testing.T) {
+	root := t.TempDir()
+	s := settings{NodeDir: filepath.Join(root, "node"), Files: &fileConfig{Root: filepath.Join(root, "web")}, Backup: &backupConfig{Enabled: true}}
+	public := filepath.Join(root, "public")
+	mustBackup(t, os.Mkdir(public, 0700))
+	mustBackup(t, os.Chmod(public, 0755))
+	link := filepath.Join(root, "link")
+	mustBackup(t, os.Symlink(public, link))
+	for _, invalid := range []string{root, s.NodeDir, filepath.Join(s.NodeDir, "db"), s.Files.Root, public, link, filepath.Join(link, "private")} {
+		s.Backup.Dir = invalid
+		if _, err := s.backupDir(); err == nil {
+			t.Fatal("unsafe backup directory", invalid)
+		}
+	}
+	s.Backup.Dir = filepath.Join(root, "nested", "archives")
+	dir, err := s.backupDir()
+	mustBackup(t, err)
+	info, err := os.Stat(dir)
+	mustBackup(t, err)
+	if dir != s.Backup.Dir || info.Mode().Perm() != 0700 {
+		t.Fatal("wrong directory or permissions", dir, info.Mode())
+	}
+	s.Generation = 1
+	mustBackup(t, os.Symlink(public, s.backupPath()))
+	if _, err = s.backupDir(); err == nil {
+		t.Fatal("followed a reverse directory symlink")
+	}
+}
+
 func TestBackupRetentionAndDiskReserve(t *testing.T) {
 	p := newBackupPair(t, 0)
 	r, s := p.receiver, p.sender
 	now := time.Now().UTC()
-	dir, err := r.archiveDir("remote-backups")
+	dir, err := r.backupDir()
 	mustBackup(t, err)
 	add := func(dir string, stamp, received time.Time) string {
 		name := filepath.Join(dir, stamp.Format(archiveLayout))

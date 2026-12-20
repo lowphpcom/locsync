@@ -1,6 +1,6 @@
 # LocSync
 
-**v0.3.0** 支持[定时全库备份与异地推送](#定时全库备份与异地推送)。[接管与回切](HANDOVER.zh-CN.md) · [更新记录](CHANGELOG.md)
+**v0.3.1** 支持两端独立设置[全库备份目录](#定时全库备份与异地推送)，默认使用 `/home/locsync-backup`。接收端支持时自动[同步 Mroonga 表](#mroonga)。[接管与回切](HANDOVER.zh-CN.md) · [更新记录](CHANGELOG.md)
 
 [English](README.md) · 简体中文 · [MIT 许可证](LICENSE)
 
@@ -42,6 +42,7 @@ MariaDB   ── 全量快照 + GTID 行事件 ───────────
 {
   "backup": {
     "enabled": true,
+    "dir": "/home/locsync-backup",
     "interval_hours": 6,
     "keep_days": 3,
     "push_remote": true,
@@ -52,10 +53,12 @@ MariaDB   ── 全量快照 + GTID 行事件 ───────────
 
 | 角色 | 行为 | 默认存放位置 |
 | --- | --- | --- |
-| 主控端 A | 执行全库导出，校验压缩文件后主动推送 | `node/backups/` |
-| 被控端 B | 校验并保存归档，**不会自动导入 MariaDB** | `node/remote-backups/` |
+| 主控端 A | 执行全库导出，校验压缩文件后主动推送 | `/home/locsync-backup/` |
+| 被控端 B | 校验并保存归档，**不会自动导入 MariaDB** | `/home/locsync-backup/` |
 
-两个目录都位于各自的 `node_dir` 下。接收端按自己的 `remote_keep_days` 清理收到的备份，从本机保存时间起算。双方启用后，[接管与回切](HANDOVER.zh-CN.md)会自动切换备份方向。只有当前主控端执行导出。
+两端各自从本机 JSON 读取 `backup.dir`。可让 A 使用 `/data/sql`、B 使用 `/mnt/archive/locsync`。省略或留空时默认使用 `/home/locsync-backup`。目录须为本机独立的绝对路径，归服务用户所有，权限为 `0700`。禁止使用符号链接，禁止与 `node_dir` 或 `files.root` 重叠。使用 systemd 时请先按下文[配置备份目录挂载](#使用-systemd-运行)。
+
+A → B 的归档直接保存在各自的 `backup.dir` 中。B [接管](HANDOVER.zh-CN.md)后，两端改用各自的 `backup.dir/reverse/`，回切后恢复原目录。这样收到的归档不会被当成本机导出回传。接收端的 `remote_keep_days` 从本机保存时间起算。快照、队列、身份和回执仍保存在 `node_dir` 中。
 
 **备份范围**　`mariadb-dump --all-databases` 包含整个实例的业务库、系统权限表和 LocSync 进度。即使 `sync.include` 只订阅一张表，开启推送也会将全库备份交给对端。请确认对端有权保存全部数据。TLS 保护传输，磁盘上的 `.sql.gz` 是压缩明文。请保护目录权限，先在隔离实例验证恢复。非事务表在导出期间仍有写入时，无法保证一致性。
 
@@ -70,7 +73,13 @@ MariaDB   ── 全量快照 + GTID 行事件 ───────────
 
 完成首次数据库位点确认后，主控端通过同一端口的独立 TLS 连接推送归档，无需额外开放端口或配置 SSH。被控端核对 SHA-256 和 gzip 完整性，文件落盘后才确认。同名文件内容不一致时拒绝覆盖。
 
-在两端执行 `./locsync status config.json`。主控端的 `RemoteBackup` 为 `idle`、`PendingBackups` 为 `0`，且两端 `LastRemoteBackup` 显示相同的非空文件名时，表示这份备份已确认。按文件名在被控端的 `node_dir/remote-backups/` 中查看。`LastBackup` 仅表示本机导出成功。
+在两端执行 `./locsync status config.json`。`BackupDir` 是本机当前方向的实际归档目录。主控端的 `RemoteBackup` 为 `idle`、`PendingBackups` 为 `0`，且两端 `LastRemoteBackup` 显示相同的非空文件名时，表示这份备份已确认。`LastBackup` 仅表示本机导出成功。
+
+### 升级到 v0.3.1 或更换目录
+
+1. 先停发送端，再停接收端。保留各自的 JSON、证书、整个 `node_dir` 和数据库进度。程序不会自动移动旧归档。新目录为空时，间隔模式会立即执行首次备份。
+2. 在每台机器上将原方向的归档复制到新目录。v0.2.0 和 v0.3.0 的原主机 A 使用 `node_dir/backups/`，原备机 B 使用 `node_dir/remote-backups/`。若曾换向，把 A 收到的归档和 B 本机导出的归档分别复制到各自新目录的 `reverse/`。已使用新目录布局时保留整个目录结构。使用 `cp -a` 保留修改时间、权限和未完成的接收文件。遇到同名冲突先核对内容。
+3. 核对数量与 SHA-256，保留原件直至验证完成。更新各自的 `backup.dir` 和 systemd 挂载，执行 `systemctl daemon-reload`。检查 [Mroonga 升级步骤](#mroonga)。先启动接收端，再启动发送端。检查 `BackupDir`、下一次备份时间及两端的归档，已确认文件的回执仍保存在原节点目录中。
 
 ## 快速开始
 
@@ -190,7 +199,7 @@ cd /opt/locsync
 - `status` 输出 JSON。`SourceGTID`、`ReadGTID` 和 `AppliedGTID` 分别是源库、已采集及对端已提交的位点。接收端从心跳获得源位点。`Pending` 与 `QueueBytes` 表示发送端尚未确认的队列。`ObservedCaughtUp` 只反映最近观察到的数据库进度。
 - 用 `Files`、`FileCommit`、`Backup`、`LastBackup` 检查最近的文件批次和备份。`Heartbeat`、`Updated` 和 `FileCommit` 使用 Unix 秒。失联、状态过期、`Blocked`、`CaptureError`、`LocalDrift` 或文件与备份故障会返回非零退出码，可接入现有监控。查看日志用 `journalctl -u locsync -n 50`。
 - `verify` 比较 GTID、业务表定义及 `CHECKSUM TABLE ... EXTENDED`、受管文件内容与清单。校验会读取全表和文件，需有相应权限。它不检查账号、外部依赖和所有数据库对象。切换请按[接管手册](HANDOVER.zh-CN.md)操作。
-- **从 v0.2.0 升级**时保留原配置、配对证书、节点目录和数据库进度，先更新被控端再更新主控端。两端执行 `./locsync version` 确认均为 `v0.3.0` 后，再添加异地备份字段。旧配置继续按原计划执行本机备份。
+- **从 v0.2.0 或 v0.3.0 升级**时，两端需一起更新，数据库协议增加了 Mroonga 能力协商。先按上文迁移已有归档，并检查[现有 Mroonga 表](#mroonga)。先启动被控端再启动主控端。两端执行 `./locsync version` 确认均为 `v0.3.1`。
 - **从 v0.1.0 升级**时保留两端配置、配对、节点目录及数据库进度。协议已更新，两端必须同时升级。先停发送端、再停接收端，替换程序后按相反顺序启动。先在当前方向完成一次同步和核验。已手动切换的部署保留已有轮次，使用手动流程。
 - 节点目录不能与同步目录重叠，配置文件和配对证书也不能放在同步目录里。首次数据库初始化成功、位点确认后才允许文件发布。
 
@@ -209,13 +218,21 @@ cd /opt/locsync
 }
 ```
 
-- 默认排除 `mysql`、`information_schema`、`performance_schema`、`sys`、`_locsync` 和 Mroonga 索引表。请单独配置账号与授权，并通过应用重建派生索引。
+- 默认排除 `mysql`、`information_schema`、`performance_schema`、`sys` 和 `_locsync`。请单独配置账号与授权。
 - 业务表使用 InnoDB。遇到其他不受支持的存储引擎时导出会停止。整库导出包含视图、触发器、存储例程和事件。任意库指定了非空表清单时，整个导出跳过存储例程和事件。请选全依赖表，并检查插件与对象的 DEFINER 账号。
 - 主控端使用 `--single-transaction` 和 `--master-data=2` 导出，从备份文件读取 GTID。快照期间可能短暂获取全局读锁，请避免同时执行 DDL。被控端导入前会校验 gzip 和 SHA-256。传输中断后可按字节偏移继续。
-- 被控端在同一事务内回放行事件并更新 `_locsync.progress`。业务写入只在主控端进行。主库的二进制日志保留时间应覆盖导出、传输、导入和离线时段。
+- 被控端在同一事务内回放 InnoDB 行事件并更新 `_locsync.progress`。业务写入只在主控端进行。主库的二进制日志保留时间应覆盖导出、传输、导入和离线时段。
 - 结构变更按下文处理。未知事件、日志缺失或位点不兼容会暂停复制。设置 `max_allowed_packet` 时为数据库回放的 Base64 编码预留空间。
 - 如果 SQL 导入中途失败，空 GTID 标记会阻止直接重试。先检查已部分导入的数据，再准备新的空目标实例。不要清空进度表来跳过检查。
 - 主控端最初的配对证书、源套接字路径和库表筛选共同标识同步流。变更前请规划重新初始化。节点目录还存放临时快照和运行状态，请限制访问权限。
+
+### Mroonga
+
+每次建立数据库同步连接时，被控端查询 `information_schema.ENGINES`。支持状态为 `YES` 或 `DEFAULT` 时，订阅范围内的 Mroonga 表自动参与首次快照、行增量和校验。连接后可在 `status` 中查看 `Mroonga`。仅当被控端不支持该引擎时才跳过这些表，其他订阅行与 GTID 继续同步。检测出错会中止本次连接。定时全库备份仍包含整个实例。
+
+**已有副本**若曾跳过 Mroonga，请先暂停相关索引表写入，等旧版本追平，再按已应用的 GTID 在备用机上单独恢复或重建缺失的索引表。核对表结构、分词器与数据。缺少初始表时程序会暂停，保留 `_locsync.progress`。请确保双方插件兼容，备用机上的应用索引更新进程保持停用。
+
+首次快照在导出期间对选中的 Mroonga 表持有读锁，请授予 `LOCK TABLES` 权限并预留索引写入等待时间。Mroonga 不支持事务。若出现 `interrupted Mroonga write`，请保留待处理标记和日志，停止复制，按最后确认的 GTID 核对并修复受影响的记录后再重试。DDL 仍须在本地审核。
 
 ### 断线与追平
 
@@ -275,13 +292,18 @@ cd /opt/locsync
 
 ## 使用 systemd 运行
 
-先停止前台运行的程序，再在两台机器的仓库目录安装 [systemd 服务](deploy/locsync.service)。被控端将首行改成 `role=receiver`。仅同步数据库时，跳过安装扩展配置目录和文件的两条命令。如果更改了默认同步目录，请同步修改[主控端](deploy/sender-files.conf)和[被控端](deploy/receiver-files.conf)的挂载路径。
+先停止前台运行的程序，再在两台机器的仓库目录安装 [systemd 服务](deploy/locsync.service)。被控端将首行改成 `role=receiver`。没有目录同步时跳过 `files.conf`，未启用备份时跳过备份的两条命令。如果更改了默认同步目录，请同步修改[主控端](deploy/sender-files.conf)和[被控端](deploy/receiver-files.conf)的挂载路径。
+
+服务默认限制访问 `/home` 和写入其他路径。启用备份时，先创建私有目录并安装[备份挂载配置](deploy/backup.conf)。自定义目录时，把下面的创建路径以及本机 `backup.conf` 中的 `BindPaths` 和 `ReadWritePaths` 都改成该机的 `backup.dir`。两端都要配置，其他目录的访问限制保持不变。
 
 ```sh
 role=sender
 install -m 0644 deploy/locsync.service /etc/systemd/system/locsync.service
 install -d /etc/systemd/system/locsync.service.d
 install -m 0644 "deploy/$role-files.conf" /etc/systemd/system/locsync.service.d/files.conf
+# 启用备份时执行以下两条命令
+install -d -m 0700 /home/locsync-backup
+install -m 0644 deploy/backup.conf /etc/systemd/system/locsync.service.d/backup.conf
 systemctl daemon-reload
 systemctl enable --now locsync
 journalctl -u locsync -f

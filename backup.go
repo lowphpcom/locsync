@@ -8,12 +8,17 @@ import (
 	"io"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
+const defaultBackupDir = "/home/locsync-backup"
+
 type backupConfig struct {
+	Dir         string `json:"dir,omitempty"`
 	PushRemote  bool   `json:"push_remote,omitempty"`
 	RemoteKeep  int    `json:"remote_keep_days,omitempty"`
 	RemoteMaxMB int64  `json:"remote_max_total_mb,omitempty"`
@@ -33,6 +38,9 @@ func (s settings) remoteBackups() bool {
 }
 
 func (b backupConfig) validate() error {
+	if b.Dir != "" && (!path.IsAbs(b.Dir) || b.Dir == "/" || path.Clean(b.Dir) != b.Dir || strings.ContainsRune(b.Dir, 0)) {
+		return errors.New("backup.dir must be an absolute, clean Linux directory other than /")
+	}
 	if b.PushRemote && (!b.Enabled || b.RemoteKeep < 1 || b.RemoteKeep > 36500 || b.RemoteMaxMB < 0 || b.RemoteMaxMB > 1<<30) {
 		return errors.New("backup.push_remote requires enabled, remote_keep_days (1..36500) and valid remote_max_total_mb")
 	}
@@ -78,30 +86,78 @@ func (b backupConfig) next(now, last time.Time) time.Time {
 	return today.Add(24 * time.Hour)
 }
 
-func (s settings) backupDir() (string, error) {
-	return s.archiveDir("backups")
+// Even generations use the original direction. Keep the opposite direction
+// separate so a promoted receiver never schedules, expires or sends back a
+// received dump as if it were a local export.
+func (s settings) backupPath() string {
+	if s.Generation%2 == 1 {
+		return filepath.Join(s.Backup.Dir, "reverse")
+	}
+	return s.Backup.Dir
 }
 
-func (s settings) archiveDir(name string) (string, error) {
-	dir := filepath.Join(s.NodeDir, name)
-	if s.Files != nil {
-		if err := s.isolate(""); err != nil {
-			return "", err
-		}
-	}
-	if err := os.Mkdir(dir, 0700); err == nil {
-		if err := syncDir(s.NodeDir); err != nil {
-			return "", err
-		}
-	} else if !os.IsExist(err) {
-		return "", err
-	}
-	info, err := os.Lstat(dir)
+func (s settings) checkBackupDir() error {
+	dir, err := resolve(s.Backup.Dir)
 	if err != nil {
+		return err
+	}
+	abs, err := filepath.Abs(s.Backup.Dir)
+	if err != nil || dir != abs {
+		return errors.New("backup.dir must not contain symlinks")
+	}
+	paths := []string{s.NodeDir}
+	if s.Files != nil {
+		paths = append(paths, s.Files.Root)
+	}
+	for _, path := range paths {
+		other, err := resolve(path)
+		if err != nil {
+			return err
+		}
+		if inside(other, dir) || inside(dir, other) {
+			return errors.New("backup.dir must not overlap node_dir or files.root")
+		}
+	}
+	return nil
+}
+
+func privateBackupDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		if err = os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		if err = syncDir(filepath.Dir(dir)); err != nil {
+			return err
+		}
+		info, err = os.Lstat(dir)
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0700 || !ownsBackupDir(info) {
+		return fmt.Errorf("expected a service-owned backup directory (0700): %s", dir)
+	}
+	return nil
+}
+
+func (s settings) backupDir() (string, error) {
+	if s.Files != nil {
+		if err := s.isolate(s.configPath); err != nil {
+			return "", err
+		}
+	}
+	if err := s.checkBackupDir(); err != nil {
 		return "", err
 	}
-	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-		return "", errors.New("expected a private backups directory (0700)")
+	if err := privateBackupDir(s.Backup.Dir); err != nil {
+		return "", err
+	}
+	dir := s.backupPath()
+	if dir != s.Backup.Dir {
+		if err := privateBackupDir(dir); err != nil {
+			return "", err
+		}
 	}
 	return dir, nil
 }
@@ -158,10 +214,13 @@ func (s settings) fullBackup(dir string) (time.Time, error) {
 	if err := space(filepath.Join(dir, "dump"), s.Reserve); err != nil {
 		return time.Time{}, err
 	}
-	partials, _ := filepath.Glob(filepath.Join(dir, ".locsync-dump-*"))
-	for _, p := range partials {
-		if info, e := os.Lstat(p); e == nil && info.Mode().IsRegular() {
-			os.Remove(p)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return time.Time{}, err
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".locsync-dump-") && entry.Type().IsRegular() {
+			os.Remove(filepath.Join(dir, entry.Name()))
 		}
 	}
 	f, err := os.CreateTemp(dir, ".locsync-dump-*")

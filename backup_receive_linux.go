@@ -15,6 +15,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func ownsBackupDir(info os.FileInfo) bool {
+	return int(info.Sys().(*syscall.Stat_t).Uid) == os.Geteuid()
+}
+
 func backupHash(h string) bool {
 	if len(h) != 64 || strings.ToLower(h) != h {
 		return false
@@ -36,7 +40,7 @@ func (s settings) receiveBackup(w wire) error {
 	if _, ok := archiveTime(a.Key); !ok {
 		return errors.New("invalid backup name")
 	}
-	dir, err := s.archiveDir("remote-backups")
+	dir, err := s.backupDir()
 	if err != nil {
 		return err
 	}

@@ -6,7 +6,10 @@ import (
 	"crypto/tls"
 	"errors"
 	"log"
+	"os"
 )
+
+func ownsBackupDir(os.FileInfo) bool { return false }
 
 func (s settings) receiveBackup(wire) error { return errors.New("backup reception requires Linux") }
 

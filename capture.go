@@ -23,7 +23,7 @@ import (
 )
 
 type sourceConfig struct {
-	derived  map[[2]string]bool
+	mroonga  map[[2]string]bool
 	selected selection
 	Socket   string   `json:"socket"`
 	Host     string   `json:"host"`
@@ -150,10 +150,14 @@ func (s sourceConfig) initialize(db *bolt.DB, head string) (mysql.GTIDSet, error
 
 type batch struct {
 	SchemaChange *change `json:",omitempty"`
-	GTID         string
-	Format       []byte
-	Events       [][]byte
-	Changes      map[string]int
+	// Event indices stay in the durable queue so an offline sender can
+	// decide what to deliver after negotiating the receiver's engines.
+	Mroonga []int `json:",omitempty"`
+	CRC     bool  `json:",omitempty"`
+	GTID    string
+	Format  []byte
+	Events  [][]byte
+	Changes map[string]int
 }
 
 func (s sourceConfig) store(db *bolt.DB, b batch, pos mysql.GTIDSet) error {
@@ -192,7 +196,7 @@ func (s sourceConfig) store(db *bolt.DB, b batch, pos mysql.GTIDSet) error {
 
 func (s sourceConfig) included(t *r.TableMapEvent) bool {
 	if s.selected != nil {
-		return !s.derived[[2]string{string(t.Schema), string(t.Table)}] && s.selected.includes(string(t.Schema), string(t.Table))
+		return s.selected.includes(string(t.Schema), string(t.Table))
 	}
 	if string(t.Schema) != s.Database {
 		return false
@@ -203,6 +207,14 @@ func (s sourceConfig) included(t *r.TableMapEvent) bool {
 		}
 	}
 	return true
+}
+
+func (s sourceConfig) appendEvent(b *batch, t *r.TableMapEvent, data []byte, crc bool) {
+	if s.mroonga[[2]string{string(t.Schema), string(t.Table)}] {
+		b.Mroonga = append(b.Mroonga, len(b.Events))
+		b.CRC = crc
+	}
+	b.Events = append(b.Events, bytes.Clone(data))
 }
 
 func (s sourceConfig) stream(ctx context.Context, db *bolt.DB, once bool) error {
@@ -283,14 +295,14 @@ func (s sourceConfig) consume(ctx context.Context, pos mysql.GTIDSet, head strin
 				return errors.New("table map outside transaction")
 			}
 			if s.included(e) {
-				b.Events = append(b.Events, bytes.Clone(ev.RawData))
+				s.appendEvent(&b, e, ev.RawData, crc)
 				size += int64(len(ev.RawData))
 			}
 		case *r.RowsEvent:
 			if b.GTID == "" || e.Table == nil {
 				return errors.New("rows without GTID or table")
 			}
-			if standalone && s.included(e.Table) {
+			if standalone && s.included(e.Table) && !s.mroonga[[2]string{string(e.Table.Schema), string(e.Table.Table)}] {
 				return errors.New("standalone change in a subscribed table")
 			}
 			if !s.included(e.Table) {
@@ -326,10 +338,13 @@ func (s sourceConfig) consume(ctx context.Context, pos mysql.GTIDSet, head strin
 				}
 			}
 			b.Changes[string(e.Table.Schema)+"."+string(e.Table.Table)+"."+e.Type().String()] += n
-			b.Events = append(b.Events, bytes.Clone(ev.RawData))
+			s.appendEvent(&b, e.Table, ev.RawData, crc)
 			size += int64(len(ev.RawData))
 			if e.Flags&r.RowsEventStmtEndFlag != 0 {
 				statement = len(b.Events)
+				if standalone {
+					finished = true
+				}
 			}
 		case *r.XIDEvent:
 			finished = true

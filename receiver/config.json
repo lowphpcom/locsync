@@ -4,6 +4,7 @@
   "service": "locsync.service",
   "min_free_mb": 256,
   "backup": {
+    "dir": "/home/locsync-backup",
     "enabled": false,
     "interval_hours": 6,
     "keep_days": 3,

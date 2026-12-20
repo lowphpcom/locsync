@@ -18,7 +18,7 @@ import (
 )
 
 const protocol = "locsync/1"
-const version = "v0.3.0"
+const version = "v0.3.1"
 
 func initNode(role, dir string) error {
 	usage := x509.ExtKeyUsageClientAuth

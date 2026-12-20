@@ -1,5 +1,19 @@
 # LocSync · 更新记录 / Changelog
 
+## v0.3.1
+
+### 中文
+
+- 两端可独立指定 `backup.dir`，默认 `/home/locsync-backup`。反向同步使用 `reverse/` 子目录，`status` 显示当前 `BackupDir`。新增 systemd 备份挂载配置。
+- 接收端支持 Mroonga 时，首次快照、行增量和校验均包含订阅的 Mroonga 表。仅在不支持时跳过。非事务写入中断且进度未确认时暂停回放。
+- **两端需一起升级。** 数据库通道升级为 `locsync/db/3`。保留证书、节点状态和数据库进度，迁移旧归档并补齐此前跳过的 Mroonga 表。详见[中文说明](README.zh-CN.md)和[接管手册](HANDOVER.zh-CN.md)。
+
+### English
+
+- Set `backup.dir` independently on each host. The default is `/home/locsync-backup`. Reverse transfers use the `reverse/` subdirectory. Check `BackupDir` in `status` and install the new systemd backup drop-in.
+- Snapshots, row replication and verification include subscribed Mroonga tables whenever the receiver supports the engine. Replay pauses on an interrupted nontransactional write with an unconfirmed position.
+- **Upgrade both nodes together.** The database channel now uses `locsync/db/3`. Preserve certificates, node state and database progress. Migrate existing archives and seed previously skipped Mroonga tables. See the [README](README.md) and [handover guide](HANDOVER.md).
+
 ## v0.3.0
 
 ### 中文

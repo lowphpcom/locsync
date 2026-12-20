@@ -109,6 +109,7 @@ type health struct {
 	OldestBinlog                                  string
 	Endpoint, SourceGTID                          string
 	ObservedCaughtUp                              bool
+	Mroonga                                       bool
 	LocalDrift                                    bool
 	Initialized                                   bool
 	Blocked                                       string
@@ -122,6 +123,7 @@ type health struct {
 	Managed                                       int
 	FileCommit                                    int64
 	Backup, LastBackup                            string
+	BackupDir                                     string
 	RemoteBackup, LastRemoteBackup                string
 	LastUnconfirmedRemoval                        string
 	PendingBackups                                int
@@ -145,15 +147,27 @@ func newMonitor(s settings) *monitor {
 		m.h.LastRemoteBackup = prior.LastRemoteBackup
 		m.h.LastUnconfirmedRemoval = prior.LastUnconfirmedRemoval
 	}
+	if s.Backup != nil && s.Backup.Enabled {
+		m.h.BackupDir = s.backupPath()
+	}
 	if s.remoteBackups() {
 		m.h.RemoteBackup = "waiting"
+		// Restore a previous acknowledgement only from this direction's directory.
+		if _, ok := archiveTime(m.h.LastRemoteBackup); ok && s.Role == "receiver" {
+			info, err := os.Lstat(filepath.Join(m.h.BackupDir, m.h.LastRemoteBackup))
+			if err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				m.h.RemoteBackup = "stored"
+			} else {
+				m.h.LastRemoteBackup = ""
+			}
+		}
 	}
 	if s.Files != nil {
 		m.h.Files = "waiting"
 	}
 	if s.Role == "sender" && s.Backup != nil && s.Backup.Enabled {
 		m.h.Backup = "waiting"
-		if last, e := latestBackup(filepath.Join(s.NodeDir, "backups")); e == nil && !last.IsZero() {
+		if last, e := latestBackup(m.h.BackupDir); e == nil && !last.IsZero() {
 			m.h.LastBackup = last.Format(time.RFC3339)
 		}
 	}

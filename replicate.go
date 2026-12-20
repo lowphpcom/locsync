@@ -21,18 +21,22 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 )
 
+const dbProtocol = "locsync/db/3"
+
 type message struct {
-	Handoff  *handoff `json:",omitempty"`
-	Kind     string
-	Key      string `json:",omitempty"`
-	Include  selection
-	Position string   `json:",omitempty"`
-	Archive  *archive `json:",omitempty"`
-	Offset   int64    `json:",omitempty"`
-	Size     int64    `json:",omitempty"`
-	More     bool     `json:",omitempty"`
-	Proof    *proof   `json:",omitempty"`
-	Problem  string   `json:",omitempty"`
+	Mroonga       bool        `json:",omitempty"`
+	MroongaTables [][2]string `json:",omitempty"`
+	Handoff       *handoff    `json:",omitempty"`
+	Kind          string
+	Key           string `json:",omitempty"`
+	Include       selection
+	Position      string   `json:",omitempty"`
+	Archive       *archive `json:",omitempty"`
+	Offset        int64    `json:",omitempty"`
+	Size          int64    `json:",omitempty"`
+	More          bool     `json:",omitempty"`
+	Proof         *proof   `json:",omitempty"`
+	Problem       string   `json:",omitempty"`
 }
 type wire struct {
 	*tls.Conn
@@ -105,7 +109,7 @@ func copyStream(dst io.Writer, src io.Reader, c *tls.Conn, n int64, wait time.Du
 // VerifyConnection checks the original configuration. Register every enabled
 // channel before cloning and constrain each outgoing connection to just one.
 func (s settings) configureChannels(cfg *tls.Config) {
-	cfg.NextProtos = []string{s.channel("locsync/db/2")}
+	cfg.NextProtos = []string{s.channel(dbProtocol)}
 	if s.Files != nil {
 		cfg.NextProtos = append(cfg.NextProtos, s.channel(fileProtocol))
 	}
@@ -131,7 +135,7 @@ func (s settings) replicate(cfg *tls.Config, identityDER []byte) error {
 				go s.pushBackups(s.onlyChannel(cfg, backupProtocol))
 			}
 		})
-		dbTLS := s.onlyChannel(cfg, "locsync/db/2")
+		dbTLS := s.onlyChannel(cfg, dbProtocol)
 		for {
 			err := s.push(dbTLS, identityDER, start)
 			s.state.update(func(h *health) { h.Database = fmt.Sprint(err) })
@@ -282,13 +286,25 @@ func (s settings) push(cfg *tls.Config, identityDER []byte, start func()) error 
 	v := s.Sync
 	w := wire{c, time.Duration(v.SnapshotTimeout) * time.Second}
 	key := generationKey(identityDER, v, s.Generation)
-	if err = w.send(message{Kind: "hello", Key: key, Include: v.Include, Handoff: s.handoff}); err != nil {
+	db, err := v.connect()
+	if err != nil {
+		return err
+	}
+	tables, err := mroongaTables(db, v.Include)
+	db.Close()
+	if err != nil {
+		return err
+	}
+	if err = w.send(message{Kind: "hello", Key: key, Include: v.Include, Handoff: s.handoff, MroongaTables: tables}); err != nil {
 		return err
 	}
 	state, err := w.expect("state")
 	if err != nil {
 		return err
 	}
+	mroonga := state.Mroonga
+	log.Printf("receiver Mroonga support=%t, selected Mroonga tables=%d", mroonga, len(tables))
+	s.state.update(func(h *health) { h.Mroonga = mroonga })
 	source := sourceConfig{Socket: v.Socket, User: v.User, Password: v.Password, ServerID: v.ServerID, Timeout: s.TimeoutSeconds, Limit: v.TxMB, selected: v.Include, Database: "subscription"}
 	ctx := context.Background()
 	if _, err = source.head(ctx); err != nil {
@@ -306,7 +322,7 @@ func (s settings) push(cfg *tls.Config, identityDER []byte, start func()) error 
 			return errors.New("target lost progress; rebuild into a fresh node pair before reinitializing")
 		}
 		log.Println("preparing initial database snapshot")
-		a, err := s.snapshot(key)
+		a, err := s.snapshot(key, mroonga, tables)
 		if err != nil {
 			return err
 		}
@@ -359,7 +375,7 @@ func (s settings) push(cfg *tls.Config, identityDER []byte, start func()) error 
 	if err = s.out.confirm(state.Position); err != nil {
 		return err
 	}
-	if err = w.send(message{Kind: "ping"}); err != nil {
+	if err = w.send(message{Kind: "ping", Position: head}); err != nil {
 		return err
 	}
 	ready, err := w.expect("ack")
@@ -377,7 +393,7 @@ func (s settings) push(cfg *tls.Config, identityDER []byte, start func()) error 
 	})
 	s.state.ack(state.Position)
 	w.wait = max(s.timeout(), time.Duration(v.IOTimeout)*time.Second)
-	return s.drain(w, state.Position)
+	return s.drain(w, state.Position, mroonga)
 }
 func (s settings) receive(w wire, accepted *atomic.Bool, hello message) error {
 	if len(hello.Key) != 64 {
@@ -387,12 +403,18 @@ func (s settings) receive(w wire, accepted *atomic.Bool, hello message) error {
 	if err != nil {
 		return err
 	}
+	mroonga, err := supportsMroonga(c)
+	if err != nil {
+		c.Close()
+		return err
+	}
+	s.state.update(func(h *health) { h.Mroonga = mroonga })
 	pos, err := s.receivePosition(c, hello)
 	c.Close()
 	if err != nil {
 		return err
 	}
-	if err = w.send(message{Kind: "state", Position: pos}); err != nil {
+	if err = w.send(message{Kind: "state", Position: pos, Mroonga: mroonga}); err != nil {
 		return err
 	}
 	if pos == "" {
@@ -401,7 +423,7 @@ func (s settings) receive(w wire, accepted *atomic.Bool, hello message) error {
 			return err
 		}
 		a := offer.Archive
-		if a == nil || a.Key != hello.Key || a.Size <= 0 || a.Size > s.Sync.MaxMB<<20 || len(a.Hash) != 64 {
+		if a == nil || a.Key != hello.Key || a.Mroonga != mroonga || a.Size <= 0 || a.Size > s.Sync.MaxMB<<20 || len(a.Hash) != 64 {
 			return errors.New("invalid archive")
 		}
 		g, err := mysql.ParseMariadbGTIDSet(a.GTID)
@@ -413,7 +435,7 @@ func (s settings) receive(w wire, accepted *atomic.Bool, hello message) error {
 		}
 		pos = a.GTID
 		log.Println("initial import complete", pos)
-		if err = w.send(message{Kind: "state", Position: pos}); err != nil {
+		if err = w.send(message{Kind: "state", Position: pos, Mroonga: mroonga}); err != nil {
 			return err
 		}
 	}
@@ -426,6 +448,15 @@ func (s settings) receive(w wire, accepted *atomic.Bool, hello message) error {
 	if err = readJSON(filepath.Join(s.NodeDir, "applied.json"), &saved); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	if err = s.checkPendingMroonga(hello.Key, pos); err != nil {
+		return err
+	}
+	if mroonga && (!saved.Mroonga || saved.Stream != hello.Key) {
+		if err = checkMroongaTables(db, hello); err != nil {
+			return err
+		}
+	}
+	hello.Mroonga = mroonga
 	var count int
 	var ddl bool
 	w.wait = 3 * s.timeout()
@@ -436,7 +467,6 @@ func (s settings) receive(w wire, accepted *atomic.Bool, hello message) error {
 		}
 		switch m.Kind {
 		case "ping":
-			s.state.update(func(h *health) { h.SourceGTID = m.Position })
 		case "transaction":
 			if m.Size < 4 || m.Size > (s.Sync.TxMB*2+1)<<20 {
 				return errors.New("invalid transaction length")
@@ -463,7 +493,24 @@ func (s settings) receive(w wire, accepted *atomic.Bool, hello message) error {
 				ddl = true
 				pos, err = s.migrate(db, hello.Key, pos, b)
 			} else {
+				mark := filepath.Join(s.NodeDir, "mroonga-pending.json")
+				if len(b.Mroonga) != 0 {
+					if !mroonga {
+						return errors.New("unexpected Mroonga events on an unsupported receiver")
+					}
+					extra, e := mroongaStatements(b)
+					if e != nil {
+						return e
+					}
+					count += extra
+					if e = writeJSON(mark, pendingMroonga{hello.Key, pos, b.GTID}); e != nil {
+						return e
+					}
+				}
 				pos, err = apply(db, hello.Key, pos, b, hello.Include)
+				if err == nil && len(b.Mroonga) != 0 {
+					err = os.Remove(mark)
+				}
 			}
 			if err != nil {
 				return fmt.Errorf("GTID %s: %w", b.GTID, err)
@@ -471,6 +518,9 @@ func (s settings) receive(w wire, accepted *atomic.Bool, hello message) error {
 			s.state.update(func(h *health) { h.Blocked = "" })
 		default:
 			return errors.New("unexpected sync message")
+		}
+		if m.Position != "" {
+			s.state.update(func(h *health) { h.SourceGTID = m.Position })
 		}
 		s.state.ack(pos)
 		if m.More {
@@ -486,6 +536,12 @@ func (s settings) receive(w wire, accepted *atomic.Bool, hello message) error {
 			g, e := binlogHead(db)
 			if e != nil {
 				return e
+			}
+			if saved.Mroonga != mroonga {
+				saved.Mroonga = mroonga
+				if e = writeJSON(filepath.Join(s.NodeDir, "applied.json"), saved); e != nil {
+					return e
+				}
 			}
 			s.state.update(func(h *health) { h.LocalDrift = saved.LocalDrift || saved.Local != g })
 		}

@@ -121,6 +121,7 @@ func TestDirectionFileHistory(t *testing.T) {
 }
 func TestBackupWithoutWebRoot(t *testing.T) {
 	s := settings{NodeDir: t.TempDir(), Files: &fileConfig{Root: filepath.Join(t.TempDir(), "absent")}}
+	s.Backup = &backupConfig{Dir: filepath.Join(t.TempDir(), "private"), Keep: 1, MaxMB: 1}
 	dir, err := s.backupDir()
 	if err != nil {
 		t.Fatal(err)
@@ -131,7 +132,6 @@ func TestBackupWithoutWebRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.Backup = &backupConfig{Keep: 1, MaxMB: 1}
 	if err = s.trimArchives(dir, now, false); err != nil {
 		t.Fatal(err)
 	}
